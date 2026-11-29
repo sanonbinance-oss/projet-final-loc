@@ -574,7 +574,7 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
                           <div>
                             <p className="font-bold text-slate-900">{s.prenom} {s.nom}</p>
                             <p className="text-[11px] text-slate-500">
-                              Matricule: {s.matricule} · {s.classe} {s.statutReinscription === 'EN_ATTENTE_REINSCRIPTION' ? '(Attente Réinscription)' : ''}
+                              Matricule: {s.matricule} · {s.classe} {s.statutReinscription === 'EN_ATTENTE_REINSCRIPTION' ? '(À réinscrire)' : ''}
                             </p>
                           </div>
                           <span className="text-emerald-700 font-semibold text-[11px] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
@@ -649,7 +649,7 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
                                 </div>
                                 <div className="text-right shrink-0">
                                   <span className="font-mono text-[11px] block">
-                                    {isWaiting ? 'Bascule 27-28' : reste === 0 ? 'Soldé' : `${reste.toLocaleString('fr-FR')} F`}
+                                    {isWaiting ? 'Réinscription' : reste === 0 ? 'Soldé' : `${reste.toLocaleString('fr-FR')} F`}
                                   </span>
                                 </div>
                               </button>

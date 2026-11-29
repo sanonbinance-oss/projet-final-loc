@@ -31,7 +31,7 @@ import {
   setActiveAuthScope,
 } from './services/supabaseClient';
 import { getReadMessageIds, buildParentMessages } from './components/parent/ParentMessagesTab';
-import { CheckCircle2, FileDown } from 'lucide-react';
+import { CheckCircle2 } from 'lucide-react';
 
 /**
  * Détecte si l'URL courante correspond à l'accès administration réservé
@@ -369,20 +369,9 @@ export default function App() {
       />
 
       <footer className="no-print border-t border-slate-200 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>EduPay Scolarité · Gestion des Admissions &amp; Scolarités</span>
-          {currentRole !== 'admin' && (
-            <div className="flex items-center gap-2 flex-wrap">
-              <a
-                href="/edupay-scolarite-analyse-mcd-mld-mpd.pdf"
-                download="EduPay-Scolarite-Analyse-MCD-MLD-MPD.pdf"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold transition-colors whitespace-nowrap shrink-0"
-              >
-                <FileDown className="w-3.5 h-3.5" />
-                <span>Télécharger Analyse MCD / MLD / MPD (PDF)</span>
-              </a>
-            </div>
-          )}
+          <span>Lycée Excellence &amp; Avenir · Année Scolaire 2027-2028</span>
         </div>
       </footer>
     </div>

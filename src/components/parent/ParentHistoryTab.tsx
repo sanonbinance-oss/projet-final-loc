@@ -68,7 +68,7 @@ export const ParentHistoryTab: React.FC<ParentHistoryTabProps> = ({
 
       setVerifiedOwnerId(null);
       setValidationState('denied');
-      setValidationError(res.error || 'Accès refusé : jeton de session non valide.');
+      setValidationError(res.error || 'Votre session a expiré. Veuillez vous reconnecter.');
       if (res.unauthorized && onSessionInvalidRef.current) {
         onSessionInvalidRef.current();
       }
@@ -124,10 +124,10 @@ export const ParentHistoryTab: React.FC<ParentHistoryTabProps> = ({
           </div>
           <div className="space-y-1">
             <h3 className="text-base font-bold text-slate-900">
-              Accès aux reçus non autorisé
+              Connexion requise
             </h3>
             <p className="text-xs text-rose-700 max-w-md mx-auto">
-              {validationError || 'Votre jeton de session est invalide ou expiré.'}
+              {validationError || 'Votre session a expiré. Veuillez vous reconnecter à votre espace.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">

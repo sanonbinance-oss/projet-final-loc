@@ -316,7 +316,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
         {/* Action footer (Hidden on print) */}
         <div className="no-print flex items-center justify-between p-4 bg-slate-50 border-t border-slate-200">
           <span className="text-xs text-slate-500">
-            Imprimez ce reçu en main propre pour le parent ou conservez-le en archive.
+            Vous pouvez imprimer ce reçu officiel ou le conserver en archive.
           </span>
           <div className="flex items-center gap-3">
             <button
