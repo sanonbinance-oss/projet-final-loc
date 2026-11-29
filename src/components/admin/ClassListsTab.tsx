@@ -89,7 +89,17 @@ export const ClassListsTab: React.FC<ClassListsTabProps> = ({
   const school = DEFAULT_SCHOOL_INFO;
   const resolvedStaff = staffSession ?? getStaffSession();
 
-  const [selectedClass, setSelectedClass] = useState<string>('6ème');
+  const [selectedClass, setSelectedClass] = useState<string>(() => {
+    const active = students.filter(
+      (s) =>
+        s.statut !== 'radie' &&
+        (s.anneeScolaire || CURRENT_SCHOOL_YEAR) === CURRENT_SCHOOL_YEAR &&
+        s.statutReinscription !== 'EN_ATTENTE_REINSCRIPTION'
+    );
+    const has6eme = active.some((s) => s.classe === '6ème');
+    if (has6eme || active.length === 0) return '6ème';
+    return active[0].classe || 'ALL_CLASSES';
+  });
   const [scope, setScope] = useState<RosterScope>('CONFIRMED');
   const [sortBy, setSortBy] = useState<SortMode>('NAME');
   const [search, setSearch] = useState('');
@@ -509,6 +519,16 @@ export const ClassListsTab: React.FC<ClassListsTabProps> = ({
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
+            onClick={handleDownloadPdf}
+            disabled={totalDisplayedStudents === 0}
+            className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold text-xs transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>Télécharger la Liste (PDF)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleDownloadCsv}
             disabled={totalDisplayedStudents === 0}
             className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 font-semibold text-xs transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
@@ -519,22 +539,12 @@ export const ClassListsTab: React.FC<ClassListsTabProps> = ({
 
           <button
             type="button"
-            onClick={handleDownloadPdf}
-            disabled={totalDisplayedStudents === 0}
-            className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold text-xs transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
-          >
-            <Download className="w-4 h-4 shrink-0" />
-            <span>Télécharger PDF</span>
-          </button>
-
-          <button
-            type="button"
             onClick={handlePrint}
             disabled={totalDisplayedStudents === 0}
             className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold text-xs transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
           >
             <Printer className="w-4 h-4 shrink-0" />
-            <span>Imprimer la Liste</span>
+            <span>Imprimer pour Professeurs</span>
           </button>
         </div>
       </div>

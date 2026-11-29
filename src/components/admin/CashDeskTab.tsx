@@ -12,7 +12,8 @@ import {
   HeartHandshake,
   FileCheck,
   School,
-  FileSpreadsheet
+  FileSpreadsheet,
+  UserPlus
 } from 'lucide-react';
 import { Payment, Student } from '../../types';
 import { SchoolStore } from '../../services/store';
@@ -26,6 +27,7 @@ interface CashDeskTabProps {
   onPaymentRecorded: (payment: Payment) => void;
   onOpenReceipt: (payment: Payment, scolariteTotale: number, montantTotalPaye: number) => void;
   initialSelectedStudentId?: string | null;
+  onGoToEnrollNew?: () => void;
 }
 
 export const CashDeskTab: React.FC<CashDeskTabProps> = ({
@@ -33,6 +35,7 @@ export const CashDeskTab: React.FC<CashDeskTabProps> = ({
   onPaymentRecorded,
   onOpenReceipt,
   initialSelectedStudentId,
+  onGoToEnrollNew,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(() => {
@@ -140,9 +143,21 @@ export const CashDeskTab: React.FC<CashDeskTabProps> = ({
           </div>
         </div>
 
-        <div className="text-right">
-          <span className="text-[11px] text-slate-500 block">Agent de guichet</span>
-          <span className="text-xs font-semibold text-slate-800">{agentNom}</span>
+        <div className="flex items-center gap-3 flex-wrap">
+          {onGoToEnrollNew && (
+            <button
+              type="button"
+              onClick={onGoToEnrollNew}
+              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
+            >
+              <UserPlus className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>Nouvel élève (Bulletin + Espèces)</span>
+            </button>
+          )}
+          <div className="text-right">
+            <span className="text-[11px] text-slate-500 block">Agent de guichet</span>
+            <span className="text-xs font-semibold text-slate-800">{agentNom}</span>
+          </div>
         </div>
       </div>
 

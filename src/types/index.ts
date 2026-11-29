@@ -6,6 +6,7 @@ export type AdminTab =
   | 'dashboard'
   | 'statistiques'
   | 'guichet'
+  | 'inscrire'
   | 'eleves'
   | 'listes'
   | 'demandes'

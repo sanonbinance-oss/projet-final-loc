@@ -12,7 +12,6 @@ import {
   ShieldCheck,
   Users,
   Bot,
-  FileDown,
   BarChart3,
   ClipboardList
 } from 'lucide-react';
@@ -22,6 +21,7 @@ import { getStaffSession } from '../../services/supabaseClient';
 import { DashboardTab } from './DashboardTab';
 import { StatisticsTab } from './StatisticsTab';
 import { CashDeskTab } from './CashDeskTab';
+import { CounterEnrollmentTab } from './CounterEnrollmentTab';
 import { StudentsTab } from './StudentsTab';
 import { ClassListsTab } from './ClassListsTab';
 import { AdmissionsTab } from './AdmissionsTab';
@@ -98,24 +98,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <a
-              href="/edupay-scolarite-fiche-complete.pdf"
-              download="EduPay-Scolarite-Fiche-Complete.pdf"
-              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition-colors flex items-center gap-1.5 border border-emerald-200 whitespace-nowrap"
-            >
-              <FileDown className="w-3.5 h-3.5 shrink-0" />
-              <span>Fiche Projet (PDF)</span>
-            </a>
-
-            <a
-              href="/edupay-scolarite-analyse-mcd-mld-mpd.pdf"
-              download="EduPay-Scolarite-Analyse-MCD-MLD-MPD.pdf"
-              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 transition-colors flex items-center gap-1.5 border border-indigo-200 whitespace-nowrap"
-            >
-              <FileDown className="w-3.5 h-3.5 shrink-0" />
-              <span>Analyse MCD / MLD / MPD (PDF)</span>
-            </a>
-
             <button
               onClick={onSwitchToParent}
               className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer border border-slate-200 whitespace-nowrap"
@@ -162,6 +144,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           >
             <Banknote className="w-3.5 h-3.5" />
             <span>Guichet Espèces</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('inscrire')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'inscrire'
+                ? 'bg-emerald-700 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Inscrire un Élève</span>
           </button>
 
           <button
@@ -317,6 +311,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             initialSelectedStudentId={cashDeskInitialStudentId}
             onPaymentRecorded={() => onRefreshData()}
             onOpenReceipt={onOpenReceipt}
+            onGoToEnrollNew={() => setActiveTab('inscrire')}
+          />
+        )}
+
+        {activeTab === 'inscrire' && (
+          <CounterEnrollmentTab
+            staffSession={resolvedStaffSession}
+            onOpenReceipt={onOpenReceipt}
+            onEnrolled={() => onRefreshData()}
+            onNavigateToTab={setActiveTab}
           />
         )}
 
