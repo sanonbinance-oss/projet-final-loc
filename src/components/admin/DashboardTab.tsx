@@ -6,7 +6,8 @@ import {
   Clock, 
   ArrowUpRight, 
   Receipt, 
-  Smartphone
+  Smartphone,
+  ClipboardList
 } from 'lucide-react';
 import { AdminTab, AdmissionRequest, Payment, Student } from '../../types';
 import { PaymentService } from '../../services/paymentService';
@@ -73,8 +74,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <span>Guichet Espèces</span>
           </button>
           <button
+            onClick={() => onNavigateToTab('listes')}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <ClipboardList className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Listes de Classe</span>
+          </button>
+          <button
             onClick={() => onNavigateToTab('demandes')}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <span>Voir Demandes</span>
             {pendingAdmissions.length > 0 && (

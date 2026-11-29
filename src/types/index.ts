@@ -7,6 +7,7 @@ export type AdminTab =
   | 'statistiques'
   | 'guichet'
   | 'eleves'
+  | 'listes'
   | 'demandes'
   | 'transactions'
   | 'tarifs'
@@ -243,6 +244,7 @@ export type AuditActionType =
   | 'INIT_BASE'
   | 'RESET_MDP_PARENT'
   | 'INSTRUCTION_IA'
+  | 'EXPORT_LISTE_CLASSE'
   | 'AUTRE';
 
 export interface AuditLog {

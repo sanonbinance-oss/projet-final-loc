@@ -170,6 +170,13 @@ export const AuditTab: React.FC<AuditTabProps> = ({ onRefresh }) => {
             Inscription / Effectif
           </span>
         );
+      case 'EXPORT_LISTE_CLASSE':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+            <FileText className="w-3.5 h-3.5 text-teal-700" />
+            Liste de Classe (Professeurs)
+          </span>
+        );
       default:
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">

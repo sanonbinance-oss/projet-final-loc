@@ -87,6 +87,7 @@ export interface SyncResult {
   ok: boolean;
   error?: string;
   code?: string;
+  qrSignature?: string;
 }
 
 export interface FetchResult<T = any> {
@@ -196,7 +197,12 @@ async function upsertViaApi(table: string, rawPayload: Record<string, unknown>):
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string; code?: string }>(
+      const { status, data } = await apiFetchJson<{
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        qrSignature?: string;
+      }>(
         '/api/db',
         {
           method: 'POST',
@@ -209,7 +215,7 @@ async function upsertViaApi(table: string, rawPayload: Record<string, unknown>):
       );
 
       if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
+        return { ok: true, ...(data.qrSignature ? { qrSignature: data.qrSignature } : {}) };
       }
 
       const msg = data?.error || `Erreur serveur HTTP ${status}`;

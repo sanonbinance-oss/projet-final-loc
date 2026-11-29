@@ -14,22 +14,30 @@ import {
   FileSpreadsheet,
   GraduationCap,
   Sparkles,
-  ArrowRight
+  ArrowRight,
+  Printer,
+  CheckCircle2,
+  AlertCircle
 } from 'lucide-react';
-import { Student } from '../../types';
+import { Payment, Student } from '../../types';
 import { SchoolStore, CURRENT_SCHOOL_YEAR, PREVIOUS_SCHOOL_YEAR } from '../../services/store';
+import { getStaffSession } from '../../services/supabaseClient';
 import { BulkImportModal } from './BulkImportModal';
 import { ReenrollmentModal } from '../parent/ReenrollmentModal';
 
 interface StudentsTabProps {
   students: Student[];
+  payments: Payment[];
   onGoToCashDesk: (studentId: string) => void;
+  onOpenReceipt: (payment: Payment, scolariteTotale?: number, montantPaye?: number) => void;
   onStudentsChanged: () => void;
 }
 
 export const StudentsTab: React.FC<StudentsTabProps> = ({
   students,
+  payments,
   onGoToCashDesk,
+  onOpenReceipt,
   onStudentsChanged,
 }) => {
   const [search, setSearch] = useState('');
@@ -59,6 +67,15 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
   const [newMotifVenue, setNewMotifVenue] = useState<'DEMENAGEMENT' | 'EXCLUSION_PROBLEME' | 'RAPPROCHEMENT' | 'EXCELLENCE' | 'AUTRE'>('DEMENAGEMENT');
   const [newDescriptionVenue, setNewDescriptionVenue] = useState('');
   const [newMontantDon, setNewMontantDon] = useState(0);
+  const [newMontantVerse, setNewMontantVerse] = useState(0);
+  const [newNomPayeur, setNewNomPayeur] = useState('');
+  const [newNotesPaiement, setNewNotesPaiement] = useState('');
+  const [isSubmittingAdd, setIsSubmittingAdd] = useState(false);
+  const [addFormError, setAddFormError] = useState('');
+  const [lastCreatedSummary, setLastCreatedSummary] = useState<{
+    student: Student;
+    payment: Payment | null;
+  } | null>(null);
 
   const classesList = [
     'ALL',
@@ -113,41 +130,74 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
     );
   });
 
-  const handleCreateStudent = (e: React.FormEvent) => {
+  const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAddFormError('');
     if (!newNom.trim() || !newPrenom.trim() || !newTelephoneParent.trim()) {
-      alert('Veuillez remplir les informations obligatoires.');
+      setAddFormError('Veuillez remplir le nom, le prénom de l’élève et le téléphone du parent.');
       return;
     }
 
-    SchoolStore.addStudent({
-      nom: newNom.trim().toUpperCase(),
-      prenom: newPrenom.trim(),
-      dateNaissance: newDateNaissance,
-      classe: newClasse,
-      anneeScolaire: CURRENT_SCHOOL_YEAR,
-      scolariteTotale: Number(newScolarite),
-      nomParent: newNomParent.trim() || 'Parent',
-      telephoneParent: newTelephoneParent.trim(),
-      adresse: newAdresse.trim(),
-      etablissementOrigine: newEtablissementOrigine.trim() || undefined,
-      decisionBulletin: newDecisionBulletin,
-      moyenneAnnuelle: Number(newMoyenneAnnuelle) || undefined,
-      motifVenue: newMotifVenue,
-      descriptionVenue: newDescriptionVenue.trim() || undefined,
-      montantDonTotal: Number(newMontantDon) || 0,
-      statutReinscription: 'REINSCRIT',
-    });
+    const scolariteVerse = Math.max(0, Number(newMontantVerse) || 0);
+    const donVerse = Math.max(0, Number(newMontantDon) || 0);
+    if (scolariteVerse > Number(newScolarite)) {
+      setAddFormError('Le montant versé sur la scolarité ne peut pas dépasser la scolarité totale exigible.');
+      return;
+    }
 
-    setIsAddModalOpen(false);
-    // Reset form
-    setNewNom('');
-    setNewPrenom('');
-    setNewNomParent('');
-    setNewTelephoneParent('');
-    setNewEtablissementOrigine('');
-    setNewDescriptionVenue('');
-    onStudentsChanged();
+    setIsSubmittingAdd(true);
+    try {
+      const { student, payment } = await SchoolStore.enrollStudentWithPaymentAsync(
+        {
+          nom: newNom.trim().toUpperCase(),
+          prenom: newPrenom.trim(),
+          dateNaissance: newDateNaissance,
+          classe: newClasse,
+          anneeScolaire: CURRENT_SCHOOL_YEAR,
+          scolariteTotale: Number(newScolarite),
+          nomParent: newNomParent.trim() || 'Parent',
+          telephoneParent: newTelephoneParent.trim(),
+          adresse: newAdresse.trim(),
+          etablissementOrigine: newEtablissementOrigine.trim() || undefined,
+          decisionBulletin: newDecisionBulletin,
+          moyenneAnnuelle: Number(newMoyenneAnnuelle) || undefined,
+          motifVenue: newMotifVenue,
+          descriptionVenue: newDescriptionVenue.trim() || undefined,
+          montantDonTotal: donVerse,
+          statutReinscription: 'REINSCRIT',
+        },
+        scolariteVerse > 0 || donVerse > 0
+          ? {
+              montantScolarite: scolariteVerse,
+              montantDon: donVerse,
+              nomPayeur: newNomPayeur.trim() || newNomParent.trim() || 'Parent',
+              telephonePayeur: newTelephoneParent.trim(),
+              agentNom: getStaffSession()?.author || 'Secrétaire Principale',
+              notes: newNotesPaiement.trim() || undefined,
+            }
+          : undefined
+      );
+
+      setIsAddModalOpen(false);
+      setNewNom('');
+      setNewPrenom('');
+      setNewNomParent('');
+      setNewTelephoneParent('');
+      setNewEtablissementOrigine('');
+      setNewDescriptionVenue('');
+      setNewMontantDon(0);
+      setNewMontantVerse(0);
+      setNewNomPayeur('');
+      setNewNotesPaiement('');
+      setLastCreatedSummary({ student, payment });
+      onStudentsChanged();
+
+      if (payment) {
+        onOpenReceipt(payment, student.scolariteTotale, student.montantPaye);
+      }
+    } finally {
+      setIsSubmittingAdd(false);
+    }
   };
 
   const handleUpdateStudent = (e: React.FormEvent) => {
@@ -200,6 +250,9 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           <button
             onClick={() => {
               handleClassChange('6ème');
+              setAddFormError('');
+              setNewMontantVerse(0);
+              setNewMontantDon(0);
               setIsAddModalOpen(true);
             }}
             className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-semibold text-xs transition-colors flex items-center gap-2 cursor-pointer shadow-sm"
@@ -209,6 +262,60 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Confirmation Banner after Manual Enrollment */}
+      {lastCreatedSummary && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-emerald-950">
+                Élève inscrit : {lastCreatedSummary.student.prenom} {lastCreatedSummary.student.nom} ({lastCreatedSummary.student.matricule} · {lastCreatedSummary.student.classe})
+              </p>
+              <p className="text-emerald-800 mt-0.5">
+                {lastCreatedSummary.payment
+                  ? `Paiement guichet de ${lastCreatedSummary.payment.montant.toLocaleString('fr-FR')} FCFA enregistré (Quittance ${lastCreatedSummary.payment.reference}).`
+                  : 'Aucun versement enregistré lors de l’inscription. Vous pouvez encaisser au guichet à tout moment.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {lastCreatedSummary.payment ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenReceipt(
+                    lastCreatedSummary.payment!,
+                    lastCreatedSummary.student.scolariteTotale,
+                    lastCreatedSummary.student.montantPaye
+                  )
+                }
+                className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-sm whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Imprimer le Reçu</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onGoToCashDesk(lastCreatedSummary.student.id)}
+                className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-sm whitespace-nowrap"
+              >
+                <Banknote className="w-3.5 h-3.5" />
+                <span>Encaisser &amp; Imprimer Reçu</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLastCreatedSummary(null)}
+              className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+              title="Fermer l'avis"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm grid grid-cols-1 sm:grid-cols-12 gap-3 text-xs">
@@ -383,6 +490,26 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                               <span>Réinscrire</span>
                             </button>
                           )}
+
+                          {/* Print latest confirmed receipt button if any */}
+                          {(() => {
+                            const latestReceipt = payments.find(
+                              (p) => p.studentId === s.id && p.statut === 'SUCCES'
+                            );
+                            if (!latestReceipt) return null;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenReceipt(latestReceipt, s.scolariteTotale, s.montantPaye)
+                                }
+                                className="p-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                                title={`Imprimer le dernier reçu (${latestReceipt.reference})`}
+                              >
+                                <Printer className="w-4 h-4" />
+                              </button>
+                            );
+                          })()}
 
                           {/* Cash Desk button */}
                           <button
@@ -617,19 +744,107 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-[11px] font-semibold text-purple-950 mb-1">Don apporté lors de l'inscription (FCFA)</label>
-                  <input
-                    type="number"
-                    step="500"
-                    min="0"
-                    value={newMontantDon}
-                    onChange={(e) => setNewMontantDon(Number(e.target.value) || 0)}
-                    placeholder="Ex: 5000"
-                    className="w-full px-2 py-1.5 rounded-lg border border-purple-300 focus:outline-none bg-white font-mono text-xs"
-                  />
+                {/* Encaissement immédiat au guichet (Espèces + Reçu) */}
+                <div className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between border-b border-emerald-200/80 pb-1.5">
+                    <span className="font-bold text-emerald-950 text-[11px] flex items-center gap-1.5">
+                      <Banknote className="w-4 h-4 text-emerald-700" />
+                      Encaissement immédiat au guichet (Espèces)
+                    </span>
+                    <span className="text-[11px] font-mono font-bold text-emerald-800">
+                      Total reçu : {((Number(newMontantVerse) || 0) + (Number(newMontantDon) || 0)).toLocaleString('fr-FR')} F
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1.5">
+                      Montant versé sur la scolarité maintenant (FCFA)
+                    </label>
+                    <div className="flex flex-wrap gap-1.5 mb-2">
+                      {[
+                        { label: '0 F (Sans versement)', value: 0 },
+                        { label: '25 000 F', value: 25000 },
+                        { label: '50 000 F', value: 50000 },
+                        { label: `Solder (${newScolarite.toLocaleString('fr-FR')} F)`, value: newScolarite },
+                      ].map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setNewMontantVerse(preset.value)}
+                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                            newMontantVerse === preset.value
+                              ? 'bg-emerald-700 text-white border-emerald-700'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      max={newScolarite}
+                      step="500"
+                      value={newMontantVerse}
+                      onChange={(e) => setNewMontantVerse(Math.max(0, Number(e.target.value) || 0))}
+                      placeholder="Ex: 50000"
+                      className="w-full px-3 py-2 rounded-lg border border-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white font-mono font-bold text-sm text-slate-900"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-purple-950 mb-1">
+                        Don apporté lors de l&apos;inscription (FCFA)
+                      </label>
+                      <input
+                        type="number"
+                        step="500"
+                        min="0"
+                        value={newMontantDon}
+                        onChange={(e) => setNewMontantDon(Math.max(0, Number(e.target.value) || 0))}
+                        placeholder="Ex: 5000"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-purple-300 focus:outline-none bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Nom du déposant (si différent)
+                      </label>
+                      <input
+                        type="text"
+                        value={newNomPayeur}
+                        onChange={(e) => setNewNomPayeur(e.target.value)}
+                        placeholder={newNomParent || 'Par défaut : nom du parent'}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 focus:outline-none bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {(newMontantVerse > 0 || newMontantDon > 0) && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Observation sur le reçu
+                      </label>
+                      <input
+                        type="text"
+                        value={newNotesPaiement}
+                        onChange={(e) => setNewNotesPaiement(e.target.value)}
+                        placeholder="Ex: 1ère tranche + frais d'inscription payés en espèces"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 focus:outline-none bg-white text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {addFormError && (
+                <div className="flex items-center gap-2 p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{addFormError}</span>
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-2 pt-4 border-t border-slate-100">
                 <button
@@ -641,9 +856,19 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 font-semibold rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white cursor-pointer shadow-sm"
+                  disabled={isSubmittingAdd}
+                  className="px-4 py-2 font-semibold rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white cursor-pointer shadow-sm inline-flex items-center gap-2"
                 >
-                  Enregistrer l'élève
+                  {(Number(newMontantVerse) || 0) + (Number(newMontantDon) || 0) > 0 && (
+                    <Printer className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isSubmittingAdd
+                      ? 'Enregistrement...'
+                      : (Number(newMontantVerse) || 0) + (Number(newMontantDon) || 0) > 0
+                      ? "Enregistrer l'élève, Encaisser & Imprimer le Reçu"
+                      : "Enregistrer l'élève"}
+                  </span>
                 </button>
               </div>
             </form>

@@ -796,7 +796,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       try {
         const { sql, values } = buildParameterizedUpsert(table, record, queryOptions);
         await db.pool.query(sql, values);
-        sendJson(res, 200, { ok: true });
+        const qrSignature =
+          table === 'paiements' && record.reference_quittance
+            ? signReceiptReference(
+                String(record.reference_quittance),
+                String(record.eleve_matricule || ''),
+                Number(record.montant_total || 0)
+              )
+            : undefined;
+        sendJson(res, 200, { ok: true, ...(qrSignature ? { qrSignature } : {}) });
         return;
       } catch (err: unknown) {
         const pgErr = err as { code?: string; message?: string };

@@ -37,4 +37,23 @@
     margin: 0 auto !important;
     page-break-inside: avoid;
   }
+
+  .printable-roster {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    background: white !important;
+  }
+
+  .roster-page-break {
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .roster-page-break:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
 }

@@ -13,7 +13,8 @@ import {
   Users,
   Bot,
   FileDown,
-  BarChart3
+  BarChart3,
+  ClipboardList
 } from 'lucide-react';
 import { AdminTab, AdmissionRequest, Payment, StaffSession, Student } from '../../types';
 import { DEFAULT_SCHOOL_INFO, CURRENT_SCHOOL_YEAR } from '../../services/store';
@@ -22,6 +23,7 @@ import { DashboardTab } from './DashboardTab';
 import { StatisticsTab } from './StatisticsTab';
 import { CashDeskTab } from './CashDeskTab';
 import { StudentsTab } from './StudentsTab';
+import { ClassListsTab } from './ClassListsTab';
 import { AdmissionsTab } from './AdmissionsTab';
 import { TransactionsTab } from './TransactionsTab';
 import { ApiConfigTab } from './ApiConfigTab';
@@ -69,7 +71,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   return (
     <div className="min-h-screen bg-slate-100/70 pb-16">
       {/* Sub-header / Admin Status Strip */}
-      <div className="bg-white border-b border-slate-200">
+      <div className="no-print bg-white border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center font-bold text-sm">
@@ -103,6 +105,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             >
               <FileDown className="w-3.5 h-3.5 shrink-0" />
               <span>Fiche Projet (PDF)</span>
+            </a>
+
+            <a
+              href="/edupay-scolarite-analyse-mcd-mld-mpd.pdf"
+              download="EduPay-Scolarite-Analyse-MCD-MLD-MPD.pdf"
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 transition-colors flex items-center gap-1.5 border border-indigo-200 whitespace-nowrap"
+            >
+              <FileDown className="w-3.5 h-3.5 shrink-0" />
+              <span>Analyse MCD / MLD / MPD (PDF)</span>
             </a>
 
             <button
@@ -180,6 +191,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           >
             <GraduationCap className="w-3.5 h-3.5" />
             <span>Gestion des Élèves ({students.length})</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('listes')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'listes'
+                ? 'bg-emerald-700 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>Listes de Classe</span>
           </button>
 
           {!isCashierOnly && (
@@ -308,8 +331,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         {activeTab === 'eleves' && (
           <StudentsTab
             students={students}
+            payments={payments}
             onGoToCashDesk={handleGoToCashDesk}
+            onOpenReceipt={onOpenReceipt}
             onStudentsChanged={() => onRefreshData()}
+          />
+        )}
+
+        {activeTab === 'listes' && (
+          <ClassListsTab
+            students={students}
+            staffSession={resolvedStaffSession}
           />
         )}
 

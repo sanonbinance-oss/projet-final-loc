@@ -1,5 +1,6 @@
 import { AdmissionRequest, Payment, SchoolInfo, Student, TuitionTariff, AuditLog, AuditActionType } from '../types';
 import { getActiveAuthScope, getParentAccount, getStaffSession, SupabaseSyncService } from './supabaseClient';
+import { PaymentService } from './paymentService';
 
 export const CURRENT_SCHOOL_YEAR = '2027-2028';
 export const PREVIOUS_SCHOOL_YEAR = '2026-2027';
@@ -553,6 +554,113 @@ export class SchoolStore {
     return newStudent;
   }
 
+  static async enrollStudentWithPaymentAsync(
+    studentData: Omit<Student, 'id' | 'matricule' | 'montantPaye' | 'dateInscription' | 'statut' | 'anneeScolaire'> & {
+      matricule?: string;
+      anneeScolaire?: string;
+    },
+    initialCash?: {
+      montantScolarite: number;
+      montantDon: number;
+      nomPayeur?: string;
+      telephonePayeur?: string;
+      agentNom?: string;
+      notes?: string;
+    }
+  ): Promise<{ student: Student; payment: Payment | null }> {
+    const students = this.getStudents();
+    const count = students.length + 1;
+    const matricule = studentData.matricule || `EDU-27-${count.toString().padStart(4, '0')}`;
+    const anneeScolaire = studentData.anneeScolaire || CURRENT_SCHOOL_YEAR;
+
+    const scolaritePayee = Math.max(0, Number(initialCash?.montantScolarite || 0));
+    const donVerse = Math.max(0, Number(initialCash?.montantDon || 0));
+    const hasInitialPayment = scolaritePayee > 0 || donVerse > 0;
+
+    const newStudent: Student = {
+      ...studentData,
+      id: 'STU_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+      matricule,
+      anneeScolaire,
+      montantPaye: 0,
+      montantDonTotal: hasInitialPayment ? 0 : (studentData.montantDonTotal || 0),
+      dateInscription: new Date().toISOString().split('T')[0],
+      statut: 'inscrit',
+      statutReinscription: studentData.statutReinscription || 'REINSCRIT',
+    };
+
+    students.unshift(newStudent);
+    this.saveStudents(students);
+
+    const stuPayload = this.buildStudentPayload(newStudent);
+    const inscPayload = {
+      eleve_id: newStudent.id,
+      eleve_matricule: newStudent.matricule,
+      annee_scolaire: newStudent.anneeScolaire,
+      classe: newStudent.classe,
+      scolarite_totale: newStudent.scolariteTotale,
+      montant_paye: newStudent.montantPaye,
+      statut_reinscription: newStudent.statutReinscription || 'REINSCRIT',
+    };
+    this.enqueueOutbox('ELEVE', newStudent.id, stuPayload);
+    this.enqueueOutbox('INSCRIPTION', newStudent.id, inscPayload);
+
+    this.addAuditLog({
+      typeAction: 'INSCRIPTION_MANUELLE',
+      auteur: this.getActiveStaffAuthor(),
+      description: `Inscription au guichet de l'élève ${newStudent.prenom} ${newStudent.nom} en classe de ${newStudent.classe} (Matricule: ${newStudent.matricule})`,
+      details: {
+        matricule: newStudent.matricule,
+        classe: newStudent.classe,
+        scolarite: newStudent.scolariteTotale,
+        premierVersement: scolaritePayee + donVerse,
+      },
+      niveauGravite: 'INFO',
+    });
+
+    // Sync student first so PostgreSQL FK for paiements is satisfied before inserting payment
+    const stuRes = await SupabaseSyncService.syncEleveToSupabase(stuPayload);
+    if (stuRes.ok) {
+      this.removeOutbox('ELEVE', newStudent.id);
+      const inscRes = await SupabaseSyncService.syncInscriptionAnnuelleToSupabase(inscPayload);
+      if (inscRes.ok) this.removeOutbox('INSCRIPTION', newStudent.id);
+    }
+
+    if (!hasInitialPayment) {
+      return { student: newStudent, payment: null };
+    }
+
+    const payment = PaymentService.encaisserEspecesAuGuichet({
+      studentId: newStudent.id,
+      studentMatricule: newStudent.matricule,
+      studentNom: `${newStudent.prenom} ${newStudent.nom}`,
+      studentClasse: newStudent.classe,
+      montantScolarite: scolaritePayee,
+      montantDon: donVerse,
+      nomPayeur: initialCash?.nomPayeur?.trim() || newStudent.nomParent,
+      telephonePayeur: initialCash?.telephonePayeur?.trim() || newStudent.telephoneParent,
+      agentNom: initialCash?.agentNom?.trim() || this.getActiveStaffAuthor(),
+      notes:
+        initialCash?.notes?.trim() ||
+        (donVerse > 0
+          ? `Inscription guichet : Scolarité (${scolaritePayee} F) + Don (${donVerse} F)`
+          : `Premier versement à l'inscription (${newStudent.classe})`),
+    });
+
+    const paySyncResult = await this.addPaymentAsync(payment);
+    const finalPayment: Payment = paySyncResult.qrSignature
+      ? { ...payment, qrSignature: paySyncResult.qrSignature }
+      : payment;
+    const latestStudent =
+      this.getStudents().find((s) => s.id === newStudent.id) || {
+        ...newStudent,
+        montantPaye: scolaritePayee,
+        montantDonTotal: donVerse,
+      };
+
+    return { student: latestStudent, payment: finalPayment };
+  }
+
   static updateStudent(student: Student) {
     const students = this.getStudents();
     const index = students.findIndex((s) => s.id === student.id);
@@ -1035,7 +1143,7 @@ export class SchoolStore {
     return { updatedStudent };
   }
 
-  static async addPaymentAsync(payment: Payment): Promise<{ synced: boolean; error?: string }> {
+  static async addPaymentAsync(payment: Payment): Promise<{ synced: boolean; error?: string; qrSignature?: string }> {
     const { updatedStudent } = this.preparePaymentLocally(payment);
     const payPayload = this.buildPaymentPayload(payment);
     this.enqueueOutbox('PAIEMENT', payment.id, payPayload);
@@ -1052,7 +1160,15 @@ export class SchoolStore {
     const payRes = await SupabaseSyncService.syncPaiementToSupabase(payPayload);
     if (payRes.ok) {
       this.removeOutbox('PAIEMENT', payment.id);
-      return { synced: true };
+      if (payRes.qrSignature) {
+        const list = this.getPayments();
+        const idx = list.findIndex((p) => p.id === payment.id);
+        if (idx !== -1) {
+          list[idx] = { ...list[idx], qrSignature: payRes.qrSignature };
+          this.savePayments(list);
+        }
+      }
+      return { synced: true, qrSignature: payRes.qrSignature };
     }
     this.enqueueOutbox('PAIEMENT', payment.id, payPayload, payRes.error);
     return { synced: false, error: payRes.error };
