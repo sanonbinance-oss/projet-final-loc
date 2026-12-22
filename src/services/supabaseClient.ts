@@ -897,7 +897,13 @@ export class SupabaseSyncService {
       statut: statut === 'SUCCES' || statut === 'approved' ? 'approved' : 'pending',
     });
     delete cleaned.montant_total;
+    const isUuid = (val: unknown): boolean =>
+      typeof val === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+
     delete cleaned.date_paiement;
+    if (!isUuid(cleaned.id)) delete cleaned.id;
+    if (cleaned.parent_compte_id && !isUuid(cleaned.parent_compte_id)) delete cleaned.parent_compte_id;
 
     const { error } = await supabase
       .from('paiements')
@@ -908,6 +914,10 @@ export class SupabaseSyncService {
 
   static async syncEleveToSupabase(eleve: Record<string, unknown>): Promise<SyncResult> {
     if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const isUuid = (val: unknown): boolean =>
+      typeof val === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+
     const nomComplet =
       String(eleve.nom_complet || '').trim() ||
       `${String(eleve.nom || '')} ${String(eleve.prenom || '')}`.trim() ||
@@ -921,6 +931,8 @@ export class SupabaseSyncService {
       date_modification: new Date().toISOString(),
     });
     delete cleaned.montant_paye;
+    if (!isUuid(cleaned.id)) delete cleaned.id;
+    if (cleaned.parent_compte_id && !isUuid(cleaned.parent_compte_id)) delete cleaned.parent_compte_id;
 
     const { error } = await supabase.from('eleves').upsert(cleaned, { onConflict: 'matricule' });
     return error ? { ok: false, error: error.message } : { ok: true };
@@ -928,6 +940,10 @@ export class SupabaseSyncService {
 
   static async syncElevesBatchToSupabase(eleves: Array<Record<string, unknown>>): Promise<SyncResult> {
     if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const isUuid = (val: unknown): boolean =>
+      typeof val === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+
     const cleaned = eleves.map((eleve) => {
       const nomComplet =
         String(eleve.nom_complet || '').trim() ||
@@ -941,6 +957,8 @@ export class SupabaseSyncService {
         date_modification: new Date().toISOString(),
       });
       delete row.montant_paye;
+      if (!isUuid(row.id)) delete row.id;
+      if (row.parent_compte_id && !isUuid(row.parent_compte_id)) delete row.parent_compte_id;
       return row;
     });
 
