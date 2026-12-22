@@ -130,17 +130,17 @@ export const ApiConfigTab: React.FC = () => {
               {dbStatus.tablesExiste ? (
                 <>
                   <CheckCircle className="w-5 h-5 text-emerald-600 shrink-0" />
-                  <span>Base Vercel PostgreSQL 100% Opérationnelle !</span>
+                  <span>Supabase (Auth + PostgreSQL + RLS) Opérationnel !</span>
                 </>
               ) : dbStatus.connecte ? (
                 <>
                   <ShieldCheck className="w-5 h-5 text-blue-600 shrink-0" />
-                  <span>Connexion établie, préparation des tables...</span>
+                  <span>Connexion Supabase établie, migration SQL requise...</span>
                 </>
               ) : (
                 <>
                   <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
-                  <span>Liaison Vercel PostgreSQL non détectée ou en erreur</span>
+                  <span>Supabase non configuré ou en erreur</span>
                 </>
               )}
             </div>

@@ -15,6 +15,7 @@ export type AdminTab =
   | 'journal'
   | 'equipe'
   | 'ia'
+  | 'supabase'
   | 'api';
 
 export type StaffRole = 'DIRECTEUR' | 'SECRETAIRE' | 'CAISSIER';
@@ -56,7 +57,7 @@ export interface StaffSession {
 }
 
 export interface StaffUser {
-  id: number;
+  id: string | number;
   nomComplet: string;
   email: string;
   role: StaffRole;

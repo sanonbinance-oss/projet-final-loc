@@ -88,8 +88,8 @@ export const ParentAuthCard: React.FC<ParentAuthCardProps> = ({
       return;
     }
 
-    if (mode === 'register' && (!nomComplet.trim() || password.length < 4)) {
-      setError('Veuillez indiquer votre nom complet et un mot de passe d’au moins 4 caractères.');
+    if (mode === 'register' && (!nomComplet.trim() || password.length < 6)) {
+      setError('Veuillez indiquer votre nom complet et un mot de passe d’au moins 6 caractères.');
       return;
     }
 
@@ -387,10 +387,10 @@ export const ParentAuthCard: React.FC<ParentAuthCardProps> = ({
                 <input
                   type="password"
                   required
-                  minLength={4}
+                  minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'register' ? 'Minimum 4 caractères' : 'Votre mot de passe'}
+                  placeholder={mode === 'register' ? 'Minimum 6 caractères' : 'Votre mot de passe'}
                   className="w-full pl-9 pr-3 py-2.5 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>

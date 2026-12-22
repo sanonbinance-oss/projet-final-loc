@@ -50,8 +50,8 @@ export const StaffManagementTab: React.FC<StaffManagementTabProps> = ({ staffSes
   const [newPin, setNewPin] = useState('');
   const [pinLoading, setPinLoading] = useState(false);
 
-  // Director reset of another staff member's PIN
-  const [resettingStaffId, setResettingStaffId] = useState<number | null>(null);
+  // Director reset of another staff member's password
+  const [resettingStaffId, setResettingStaffId] = useState<string | number | null>(null);
   const [resetStaffPinValue, setResetStaffPinValue] = useState('');
   const [resetStaffLoading, setResetStaffLoading] = useState(false);
 

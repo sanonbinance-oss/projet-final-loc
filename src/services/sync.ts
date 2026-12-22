@@ -42,9 +42,9 @@ let lastTriggerTime = 0;
 let eventListenersBound = false;
 
 function formatDbError(error?: string): string {
-  const msg = error || 'Impossible de joindre le serveur.';
-  if (msg.includes('DATABASE_URL') || msg.includes('POSTGRES_URL') || msg.includes('non reliée')) {
-    return 'Base de données non reliée.';
+  const msg = error || 'Impossible de joindre Supabase.';
+  if (msg.includes('VITE_SUPABASE_URL') || msg.includes('non configuré')) {
+    return 'Supabase non configuré.';
   }
   return msg;
 }

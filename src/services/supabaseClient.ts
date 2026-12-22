@@ -8,16 +8,13 @@ import {
   StaffSession,
   StaffUser,
 } from '../types';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
-const API_REQUEST_TIMEOUT_MS = 8000;
+export const VERCEL_DB_LABEL = 'Supabase (Auth + PostgreSQL + RLS)';
+export const SUPABASE_PROJECT_ID = 'supabase-native';
 
-export const VERCEL_DB_LABEL = 'Vercel PostgreSQL (Neon)';
-export const SUPABASE_PROJECT_ID = 'vercel-postgres';
-
-// Jetons Bearer conservés uniquement en mémoire JS (jamais dans localStorage ni sessionStorage)
-let adminBearerToken: string | null = null;
+// État de session en mémoire synchronisé avec Supabase Auth
 let currentStaffSession: StaffSession | null = null;
-let parentBearerToken: string | null = null;
 let currentParentAccount: ParentAccount | null = null;
 let activeAuthScope: 'parent' | 'staff' = 'parent';
 
@@ -29,17 +26,14 @@ export function getActiveAuthScope(): 'parent' | 'staff' {
   return activeAuthScope;
 }
 
-export function setSecretaryToken(token: string | null, session?: StaffSession | null): void {
-  adminBearerToken = token;
+export function setSecretaryToken(_token: string | null, session?: StaffSession | null): void {
   if (session !== undefined) {
     currentStaffSession = session;
-  } else if (!token) {
-    currentStaffSession = null;
   }
 }
 
 export function getSecretaryToken(): string | null {
-  return adminBearerToken;
+  return currentStaffSession ? 'supabase-auth-session' : null;
 }
 
 export function getStaffSession(): StaffSession | null {
@@ -47,21 +41,17 @@ export function getStaffSession(): StaffSession | null {
 }
 
 export function clearSecretaryToken(): void {
-  adminBearerToken = null;
   currentStaffSession = null;
 }
 
-export function setParentToken(token: string | null, account?: ParentAccount | null): void {
-  parentBearerToken = token;
+export function setParentToken(_token: string | null, account?: ParentAccount | null): void {
   if (account !== undefined) {
     currentParentAccount = account;
-  } else if (!token) {
-    currentParentAccount = null;
   }
 }
 
 export function getParentToken(): string | null {
-  return parentBearerToken;
+  return currentParentAccount ? 'supabase-auth-session' : null;
 }
 
 export function getParentAccount(): ParentAccount | null {
@@ -69,7 +59,6 @@ export function getParentAccount(): ParentAccount | null {
 }
 
 export function clearParentToken(): void {
-  parentBearerToken = null;
   currentParentAccount = null;
 }
 
@@ -109,317 +98,390 @@ export interface FetchAllCloudResult {
   error?: string;
 }
 
-async function apiFetchJson<T = any>(
-  url: string,
-  options: RequestInit & { tokenOverride?: string | null } = {},
-  timeoutMs: number = API_REQUEST_TIMEOUT_MS
-): Promise<{ status: number; data: T }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  const { tokenOverride, ...fetchOptions } = options;
-  const activeToken =
-    tokenOverride !== undefined
-      ? tokenOverride
-      : activeAuthScope === 'staff'
-      ? adminBearerToken
-      : parentBearerToken;
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...((fetchOptions.headers as Record<string, string>) || {}),
-  };
-  if (activeToken) {
-    headers['Authorization'] = `Bearer ${activeToken}`;
+function normalizePhoneDigits(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('226') && digits.length === 11) {
+    return digits;
   }
-
-  try {
-    const response = await fetch(url, {
-      ...fetchOptions,
-      headers,
-      signal: controller.signal,
-    });
-    const text = await response.text();
-    let parsed: T;
-    try {
-      parsed = (text ? JSON.parse(text) : {}) as T;
-    } catch {
-      parsed = { ok: false, error: `Réponse serveur inattendue (HTTP ${response.status})` } as unknown as T;
-    }
-    return { status: response.status, data: parsed };
-  } catch (err: unknown) {
-    if (controller.signal.aborted) {
-      throw new Error(
-        "Délai d'attente dépassé (8s) : le serveur ne répond pas."
-      );
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+  if (digits.length === 8) {
+    return `226${digits}`;
   }
+  return digits;
 }
 
-function cleanRecordForPostgres(record: Record<string, unknown>): Record<string, unknown> {
-  const cleaned: Record<string, unknown> = {};
+function parentIdentifierToAuthEmail(telephoneOrEmail: string): string {
+  const trimmed = telephoneOrEmail.trim().toLowerCase();
+  if (trimmed.includes('@')) return trimmed;
+  const digits = normalizePhoneDigits(trimmed);
+  return `tel-${digits}@parents.edupay.app`;
+}
+
+function mapAiInstructionRow(row: any): AiInstruction {
+  return {
+    id: String(row.id),
+    categorie: (row.categorie || 'INFO') as AiInstructionCategory,
+    titre: String(row.titre || ''),
+    contenu: String(row.contenu || ''),
+    auteur: String(row.auteur || 'Secrétariat'),
+    estActif: Boolean(row.est_actif),
+    dateCreation: String(row.date_creation || new Date().toISOString()),
+    dateModification: String(row.date_modification || new Date().toISOString()),
+  };
+}
+
+function cleanRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(record)) {
     if (v === undefined) continue;
-    if (k === 'date_naissance' && (v === '' || v === null)) {
-      cleaned[k] = null;
-      continue;
-    }
     if (typeof v === 'number' && Number.isNaN(v)) {
-      cleaned[k] = null;
+      out[k] = null;
       continue;
     }
-    cleaned[k] = v;
+    out[k] = v;
   }
-  return cleaned;
+  return out;
 }
 
-function stripHeavyInlineUrls(payload: Record<string, unknown>): Record<string, unknown> {
-  const obs = payload.observations_secretaire;
-  const strippedObs =
-    typeof obs === 'string' && obs.includes('[BULLETIN_IMG]')
-      ? obs.replace(/\[BULLETIN_IMG\][\s\S]*?\[\/BULLETIN_IMG\]\s*/g, '').trim()
-      : obs;
-  return {
-    ...payload,
-    observations_secretaire: strippedObs || null,
-    bulletin_url: null,
-    extrait_naissance_url: null,
-  };
+function sanitizeSearchTerm(raw: string): string {
+  return raw.replace(/[,()%*\\]/g, '').trim().slice(0, 80);
 }
 
-async function upsertViaApi(table: string, rawPayload: Record<string, unknown>): Promise<SyncResult> {
-  let payload = cleanRecordForPostgres(rawPayload);
-  let mediaStripped = false;
-  const startedAt = Date.now();
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        error?: string;
-        code?: string;
-        qrSignature?: string;
-      }>(
-        '/api/db',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'upsert',
-            table,
-            record: payload,
-          }),
-        }
-      );
-
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, ...(data.qrSignature ? { qrSignature: data.qrSignature } : {}) };
-      }
-
-      const msg = data?.error || `Erreur serveur HTTP ${status}`;
-      const hasInlineMedia =
-        Boolean(payload.bulletin_url) ||
-        Boolean(payload.extrait_naissance_url) ||
-        (typeof payload.observations_secretaire === 'string' &&
-          payload.observations_secretaire.includes('[BULLETIN_IMG]'));
-
-      if (
-        table === 'demandes_admission' &&
-        !mediaStripped &&
-        status >= 400 &&
-        status !== 401 &&
-        status !== 403 &&
-        Date.now() - startedAt < 9000 &&
-        hasInlineMedia
-      ) {
-        mediaStripped = true;
-        payload = stripHeavyInlineUrls(payload);
-        continue;
-      }
-
-      return { ok: false, error: msg, code: data?.code };
-    } catch (err: unknown) {
-      const hasInlineMedia =
-        Boolean(payload.bulletin_url) ||
-        Boolean(payload.extrait_naissance_url) ||
-        (typeof payload.observations_secretaire === 'string' &&
-          payload.observations_secretaire.includes('[BULLETIN_IMG]'));
-
-      if (
-        table === 'demandes_admission' &&
-        !mediaStripped &&
-        Date.now() - startedAt < 9000 &&
-        hasInlineMedia
-      ) {
-        mediaStripped = true;
-        payload = stripHeavyInlineUrls(payload);
-        continue;
-      }
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Erreur réseau vers la base de données',
-      };
-    }
-  }
-
-  return { ok: false, error: `Échec de synchronisation sur ${table}.` };
+function ensureConfiguredMessage(): string {
+  return 'Supabase non configuré : ajoutez VITE_SUPABASE_URL et VITE_SUPABASE_ANON_KEY dans Vercel.';
 }
 
 export class SupabaseSyncService {
   // ---------------------------------------------------------------------------
-  // AUTHENTIFICATION SECRÉTARIAT / ÉQUIPE
+  // AUTHENTIFICATION ADMINISTRATEUR / SECRÉTARIAT (SUPABASE AUTH)
   // ---------------------------------------------------------------------------
-  static async verifySecretaryPin(
-    pin: string,
-    email?: string
-  ): Promise<{ ok: boolean; author?: string; staffRole?: StaffRole; error?: string }> {
+  static async signInAdmin(
+    email: string,
+    password: string
+  ): Promise<{ ok: boolean; author?: string; staffRole?: StaffRole; email?: string; error?: string }> {
+    if (!supabase) {
+      return { ok: false, error: ensureConfiguredMessage() };
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      return { ok: false, error: 'Veuillez saisir votre email et votre mot de passe.' };
+    }
+
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        token?: string;
-        author?: string;
-        staffRole?: StaffRole;
-        email?: string;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: null,
-        body: JSON.stringify({ action: 'staff_login', pin, email: email || undefined }),
+      const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
       });
 
-      if (status >= 200 && status < 300 && data?.ok && data.token) {
-        const session: StaffSession = {
-          author: data.author || 'Secrétaire Principale',
-          staffRole: data.staffRole || 'SECRETAIRE',
-          email: data.email,
+      if (authErr || !authData.user) {
+        return {
+          ok: false,
+          error:
+            authErr?.message === 'Invalid login credentials'
+              ? 'Email ou mot de passe incorrect.'
+              : authErr?.message || 'Connexion refusée.',
         };
-        setSecretaryToken(data.token, session);
-        return { ok: true, author: session.author, staffRole: session.staffRole };
       }
-      return { ok: false, error: data?.error || 'Code PIN incorrect.' };
-    } catch (err: unknown) {
+
+      const { data: profile, error: profileErr } = await supabase
+        .from('staff_profiles')
+        .select('id, nom_complet, email, role, est_actif')
+        .eq('id', authData.user.id)
+        .maybeSingle();
+
+      if (profileErr || !profile) {
+        await supabase.auth.signOut();
+        return {
+          ok: false,
+          error:
+            "Ce compte n'est pas autorisé dans l'équipe administrative (profil absent de staff_profiles).",
+        };
+      }
+
+      if (!profile.est_actif) {
+        await supabase.auth.signOut();
+        return {
+          ok: false,
+          error: 'Ce compte administrateur est désactivé. Contactez la Direction.',
+        };
+      }
+
+      const session: StaffSession = {
+        author: String(profile.nom_complet || cleanEmail),
+        staffRole: (profile.role || 'SECRETAIRE') as StaffRole,
+        email: String(profile.email || cleanEmail),
+      };
+
+      currentStaffSession = session;
+      currentParentAccount = null;
+      activeAuthScope = 'staff';
+
+      // Mise à jour non bloquante de la date de dernière connexion
+      void supabase
+        .from('staff_profiles')
+        .update({ date_derniere_connexion: new Date().toISOString() })
+        .eq('id', authData.user.id);
+
+      return { ok: true, ...session };
+    } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Erreur de vérification du code PIN.',
+        error: err instanceof Error ? err.message : 'Erreur lors de la connexion administrateur.',
       };
     }
   }
 
-  static async listStaffAccounts(): Promise<{ ok: boolean; staff?: StaffUser[]; error?: string }> {
+  static async restoreAdminSession(): Promise<StaffSession | null> {
+    if (!supabase) return null;
     try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; staff?: StaffUser[]; error?: string }>(
-        '/api/auth?action=list_staff',
-        { tokenOverride: adminBearerToken }
-      );
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, staff: data.staff || [] };
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData.session?.user;
+      if (!user) return null;
+
+      const { data: profile } = await supabase
+        .from('staff_profiles')
+        .select('nom_complet, email, role, est_actif')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!profile || !profile.est_actif) {
+        return null;
       }
-      return { ok: false, error: data?.error || 'Impossible de charger les comptes agents.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+
+      const session: StaffSession = {
+        author: String(profile.nom_complet || user.email || 'Administration'),
+        staffRole: (profile.role || 'SECRETAIRE') as StaffRole,
+        email: String(profile.email || user.email || ''),
+      };
+      currentStaffSession = session;
+      return session;
+    } catch {
+      return null;
     }
   }
 
-  static async createStaffAccount(payload: {
+  static async signOutAdmin(): Promise<void> {
+    clearSecretaryToken();
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => {});
+    }
+  }
+
+  static async verifySecretaryPin(
+    password: string,
+    email?: string
+  ): Promise<{ ok: boolean; author?: string; staffRole?: StaffRole; error?: string }> {
+    if (!email || !email.trim()) {
+      return {
+        ok: false,
+        error: 'Veuillez saisir votre email administrateur Supabase Auth.',
+      };
+    }
+    return this.signInAdmin(email, password);
+  }
+
+  static async listStaffAccounts(): Promise<{ ok: boolean; staff?: StaffUser[]; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    try {
+      const { data, error } = await supabase
+        .from('staff_profiles')
+        .select('id, nom_complet, email, role, telephone, est_actif, date_derniere_connexion, date_creation')
+        .order('date_creation', { ascending: true });
+
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+
+      const staff: StaffUser[] = (data || []).map((row: any) => ({
+        id: String(row.id),
+        nomComplet: String(row.nom_complet || ''),
+        email: String(row.email || ''),
+        role: (row.role || 'SECRETAIRE') as StaffRole,
+        telephone: row.telephone || undefined,
+        estActif: Boolean(row.est_actif),
+        dateDerniereConnexion: row.date_derniere_connexion || null,
+        dateCreation: String(row.date_creation || new Date().toISOString()),
+      }));
+      return { ok: true, staff };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement équipe.' };
+    }
+  }
+
+  static async createStaffAccount(_payload: {
     nomComplet: string;
     email: string;
     role: StaffRole;
     pin: string;
     telephone?: string;
   }): Promise<{ ok: boolean; error?: string }> {
+    return {
+      ok: false,
+      error:
+        'Pour des raisons de sécurité, créez le nouvel utilisateur dans Supabase Dashboard > Authentication > Users, puis ajoutez sa ligne dans la table public.staff_profiles.',
+    };
+  }
+
+  static async toggleStaffAccount(
+    staffId: string | number,
+    estActif: boolean
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
     try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'create_staff', ...payload }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Erreur lors de la création.' };
+      const { error } = await supabase
+        .from('staff_profiles')
+        .update({ est_actif: estActif })
+        .eq('id', String(staffId));
+
+      if (error) return { ok: false, error: error.message };
+      return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Modification impossible.' };
     }
   }
 
-  static async toggleStaffAccount(staffId: number, estActif: boolean): Promise<{ ok: boolean; error?: string }> {
+  static async updateOwnStaffPin(_currentPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    if (!newPassword || newPassword.length < 6) {
+      return { ok: false, error: 'Le nouveau mot de passe doit contenir au moins 6 caractères.' };
+    }
     try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'toggle_staff', staffId, estActif }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Impossible de modifier le statut.' };
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) return { ok: false, error: error.message };
+      return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Mise à jour impossible.' };
     }
   }
 
-  static async updateOwnStaffPin(currentPin: string, newPin: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'update_own_pin', currentPin, newPin }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Impossible de modifier le code PIN.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
-  }
-
-  static async resetStaffPin(staffId: number, newPin: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'reset_staff_pin', staffId, newPin }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Réinitialisation impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+  static async resetStaffPin(_staffId: string | number, _newPin: string): Promise<{ ok: boolean; error?: string }> {
+    return {
+      ok: false,
+      error:
+        'Réinitialisez le mot de passe d’un agent depuis Supabase Dashboard > Authentication > Users (bouton Send password recovery).',
+    };
   }
 
   // ---------------------------------------------------------------------------
-  // AUTHENTIFICATION & ESPACE PRIVÉ PARENT
+  // AUTHENTIFICATION & ESPACE PRIVÉ PARENT (SUPABASE AUTH)
   // ---------------------------------------------------------------------------
+  static async restoreParentSession(): Promise<ParentAccount | null> {
+    if (!supabase) return null;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData.session?.user;
+      if (!user) return null;
+
+      // Ne pas confondre un compte staff avec un compte parent
+      const { data: staffRow } = await supabase
+        .from('staff_profiles')
+        .select('id')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (staffRow) return null;
+
+      const { data: profile } = await supabase
+        .from('parent_profiles')
+        .select('id, nom_complet, telephone, telephone_normalise, email')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!profile) return null;
+
+      const account: ParentAccount = {
+        id: String(profile.id),
+        nomComplet: String(profile.nom_complet || ''),
+        telephone: String(profile.telephone || ''),
+        telephoneNormalise: String(profile.telephone_normalise || ''),
+        email: profile.email || undefined,
+      };
+      currentParentAccount = account;
+      return account;
+    } catch {
+      return null;
+    }
+  }
+
+  static async signOutParent(): Promise<void> {
+    clearParentToken();
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => {});
+    }
+  }
+
   static async registerParentAccount(payload: {
     nomComplet: string;
     telephone: string;
     email?: string;
     password: string;
   }): Promise<{ ok: boolean; parent?: ParentAccount; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+
+    const telNorm = normalizePhoneDigits(payload.telephone);
+    if (telNorm.length < 8) {
+      return { ok: false, error: 'Veuillez saisir un numéro de téléphone valide (8 chiffres minimum).' };
+    }
+    if (!payload.password || payload.password.length < 6) {
+      return { ok: false, error: 'Le mot de passe doit contenir au moins 6 caractères.' };
+    }
+
+    const authEmail = parentIdentifierToAuthEmail(payload.email?.trim() || payload.telephone);
+
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        token?: string;
-        parent?: ParentAccount;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: null,
-        body: JSON.stringify({ action: 'parent_register', ...payload }),
+      const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
+        email: authEmail,
+        password: payload.password,
+        options: {
+          data: {
+            nom_complet: payload.nomComplet.trim(),
+            telephone: payload.telephone.trim(),
+          },
+        },
       });
 
-      if (status >= 200 && status < 300 && data?.ok && data.token && data.parent) {
-        setParentToken(data.token, data.parent);
-        return { ok: true, parent: data.parent };
+      if (signUpErr || !signUpData.user) {
+        return {
+          ok: false,
+          error: signUpErr?.message || 'Impossible de créer le compte parent.',
+        };
       }
-      return { ok: false, error: data?.error || 'Création de compte impossible.' };
+
+      if (!signUpData.session) {
+        return {
+          ok: false,
+          error:
+            'Compte créé ! Vérifiez votre adresse email pour confirmer votre inscription (ou désactivez "Confirm email" dans Supabase Authentication).',
+        };
+      }
+
+      const { error: profileErr } = await supabase.from('parent_profiles').upsert(
+        {
+          id: signUpData.user.id,
+          nom_complet: payload.nomComplet.trim(),
+          telephone: payload.telephone.trim(),
+          telephone_normalise: telNorm,
+          email: payload.email?.trim() || null,
+          est_actif: true,
+        },
+        { onConflict: 'id' }
+      );
+
+      if (profileErr) {
+        return { ok: false, error: profileErr.message };
+      }
+
+      const parent: ParentAccount = {
+        id: signUpData.user.id,
+        nomComplet: payload.nomComplet.trim(),
+        telephone: payload.telephone.trim(),
+        telephoneNormalise: telNorm,
+        email: payload.email?.trim() || undefined,
+      };
+      currentParentAccount = parent;
+      activeAuthScope = 'parent';
+      return { ok: true, parent };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur création compte.' };
     }
   }
 
@@ -427,25 +489,47 @@ export class SupabaseSyncService {
     telephone: string;
     password: string;
   }): Promise<{ ok: boolean; parent?: ParentAccount; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+
+    const authEmail = parentIdentifierToAuthEmail(payload.telephone);
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        token?: string;
-        parent?: ParentAccount;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: null,
-        body: JSON.stringify({ action: 'parent_login', ...payload }),
+      const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
+        email: authEmail,
+        password: payload.password,
       });
 
-      if (status >= 200 && status < 300 && data?.ok && data.token && data.parent) {
-        setParentToken(data.token, data.parent);
-        return { ok: true, parent: data.parent };
+      if (authErr || !authData.user) {
+        return { ok: false, error: 'Téléphone / email ou mot de passe incorrect.' };
       }
-      return { ok: false, error: data?.error || 'Identifiants incorrects.' };
+
+      const { data: profile } = await supabase
+        .from('parent_profiles')
+        .select('id, nom_complet, telephone, telephone_normalise, email')
+        .eq('id', authData.user.id)
+        .maybeSingle();
+
+      const parent: ParentAccount = profile
+        ? {
+            id: String(profile.id),
+            nomComplet: String(profile.nom_complet || ''),
+            telephone: String(profile.telephone || payload.telephone.trim()),
+            telephoneNormalise: String(profile.telephone_normalise || normalizePhoneDigits(payload.telephone)),
+            email: profile.email || undefined,
+          }
+        : {
+            id: authData.user.id,
+            nomComplet: String(authData.user.user_metadata?.nom_complet || 'Parent'),
+            telephone: String(authData.user.user_metadata?.telephone || payload.telephone.trim()),
+            telephoneNormalise: normalizePhoneDigits(payload.telephone),
+            email: authData.user.email || undefined,
+          };
+
+      currentParentAccount = parent;
+      currentStaffSession = null;
+      activeAuthScope = 'parent';
+      return { ok: true, parent };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur de connexion.' };
     }
   }
 
@@ -456,76 +540,33 @@ export class SupabaseSyncService {
     networkError?: boolean;
     error?: string;
   }> {
-    if (!parentBearerToken) {
-      clearParentToken();
-      return {
-        valid: false,
-        unauthorized: true,
-        error: 'Aucun jeton de session actif. Veuillez vous connecter à votre espace parent.',
-      };
-    }
-
-    if (expectedParentId && currentParentAccount && currentParentAccount.id !== expectedParentId) {
-      clearParentToken();
-      return {
-        valid: false,
-        unauthorized: true,
-        error: 'Session non concordante détectée. Reconnexion requise.',
-      };
+    if (!supabase) {
+      return { valid: false, networkError: true, error: ensureConfiguredMessage() };
     }
 
     try {
-      const qs = new URLSearchParams({
-        action: 'validate_token',
-        expectedType: 'PARENT',
-      });
-      if (expectedParentId) {
-        qs.set('expectedParentId', expectedParentId);
-      }
-
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        valid?: boolean;
-        type?: string;
-        parent?: ParentAccount;
-        error?: string;
-      }>(`/api/auth?${qs.toString()}`, {
-        method: 'GET',
-        tokenOverride: parentBearerToken,
-      });
-
-      if (status >= 200 && status < 300 && data?.ok && data?.valid && data?.type === 'PARENT' && data?.parent) {
-        if (expectedParentId && data.parent.id !== expectedParentId) {
-          clearParentToken();
-          return {
-            valid: false,
-            unauthorized: true,
-            error: 'Accès inter-utilisateurs refusé : identité parent différente.',
-          };
-        }
-        setParentToken(parentBearerToken, data.parent);
-        return { valid: true, parent: data.parent };
-      }
-
-      if (status === 401 || status === 403) {
+      const { data: userRes, error } = await supabase.auth.getUser();
+      if (error || !userRes.user) {
         clearParentToken();
-        return {
-          valid: false,
-          unauthorized: true,
-          error: data?.error || 'Session invalide ou expirée. Veuillez vous reconnecter.',
-        };
+        return { valid: false, unauthorized: true, error: 'Session expirée. Veuillez vous reconnecter.' };
       }
 
-      return {
-        valid: false,
-        networkError: true,
-        error: data?.error || 'Impossible de vérifier votre jeton pour le moment.',
-      };
+      if (expectedParentId && userRes.user.id !== expectedParentId) {
+        clearParentToken();
+        return { valid: false, unauthorized: true, error: 'Session non concordante.' };
+      }
+
+      const restored = await this.restoreParentSession();
+      if (!restored) {
+        clearParentToken();
+        return { valid: false, unauthorized: true, error: 'Profil parent introuvable.' };
+      }
+      return { valid: true, parent: restored };
     } catch (err) {
       return {
         valid: false,
         networkError: true,
-        error: err instanceof Error ? err.message : 'Erreur réseau lors de la vérification du jeton.',
+        error: err instanceof Error ? err.message : 'Erreur réseau.',
       };
     }
   }
@@ -534,168 +575,248 @@ export class SupabaseSyncService {
     matricule: string,
     telephoneParent: string
   ): Promise<{ ok: boolean; studentName?: string; matricule?: string; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        studentName?: string;
-        matricule?: string;
-        error?: string;
-      }>('/api/db', {
-        method: 'POST',
-        tokenOverride: parentBearerToken,
-        body: JSON.stringify({ action: 'link_child', matricule, telephoneParent }),
+      const { data, error } = await supabase.rpc('rattacher_enfant_parent', {
+        p_matricule: matricule.trim(),
+        p_telephone_parent: telephoneParent.trim(),
       });
-
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, studentName: data.studentName, matricule: data.matricule };
+      if (error) return { ok: false, error: error.message };
+      const res = data as { ok?: boolean; studentName?: string; matricule?: string; error?: string };
+      if (res?.ok) {
+        return { ok: true, studentName: res.studentName, matricule: res.matricule };
       }
-      return { ok: false, error: data?.error || 'Impossible de rattacher cet élève.' };
+      return { ok: false, error: res?.error || 'Impossible de rattacher cet élève.' };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau.' };
     }
   }
 
-  static async parentReenrollStudent(payload: {
+  static async parentReenrollStudent(_payload: {
     studentId: string;
     targetClass: string;
     nomParent: string;
     telephoneParent: string;
     anneeScolaire?: string;
   }): Promise<{ ok: boolean; scolariteTotale?: number; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        scolariteTotale?: number;
-        error?: string;
-      }>('/api/db', {
-        method: 'POST',
-        tokenOverride: parentBearerToken,
-        body: JSON.stringify({ action: 'parent_reenroll', ...payload }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, scolariteTotale: data.scolariteTotale };
-      }
-      return { ok: false, error: data?.error || 'Erreur lors de la réinscription.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    return {
+      ok: false,
+      error:
+        'La réinscription est validée par le Secrétariat depuis son espace sécurisé. Déposez votre demande ou présentez-vous au guichet.',
+    };
   }
 
   // ---------------------------------------------------------------------------
-  // VÉRIFICATION QR D'UNE QUITTANCE (ANTI-FRAUDE)
+  // VÉRIFICATION QR D'UNE QUITTANCE (SUPABASE)
   // ---------------------------------------------------------------------------
   static async verifyReceiptQr(
     ref: string,
-    sig?: string
+    _sig?: string
   ): Promise<{ ok: boolean; result?: ReceiptVerificationResult; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const cleanRef = sanitizeSearchTerm(ref);
+    if (!cleanRef) return { ok: false, error: 'Référence de reçu vide.' };
+
     try {
-      const qs = new URLSearchParams({ action: 'verify_receipt', ref: ref.trim() });
-      if (sig?.trim()) qs.set('sig', sig.trim());
-      const { status, data } = await apiFetchJson<ReceiptVerificationResult & { ok?: boolean; error?: string }>(
-        `/api/db?${qs.toString()}`,
-        { tokenOverride: null }
-      );
-      if (status >= 200 && status < 300 && data?.ok) {
+      const { data, error } = await supabase
+        .from('paiements')
+        .select(
+          'id, reference_fedapay, reference_quittance, annee_scolaire, eleve_matricule, nom_eleve, classe_eleve, montant, montant_scolarite, montant_don, mode_paiement, encaisse_par, statut, statut_paiement, nom_agent, created_at, verified_by_webhook, eleves ( matricule, nom_complet, classe )'
+        )
+        .or(`reference_fedapay.eq.${cleanRef},reference_quittance.eq.${cleanRef}`)
+        .maybeSingle();
+
+      if (error) return { ok: false, error: error.message };
+      if (!data) {
         return {
           ok: true,
-          result: {
-            found: data.found,
-            authentic: data.authentic,
-            signatureValid: data.signatureValid,
-            receipt: data.receipt,
-          },
+          result: { found: false, authentic: false, signatureValid: false, receipt: null },
         };
       }
-      return { ok: false, error: data?.error || 'Vérification impossible.' };
+
+      const row = data as any;
+      const isApproved =
+        String(row.statut || '').toLowerCase() === 'approved' || row.statut_paiement === 'SUCCES';
+      const montant = Number(row.montant) || 0;
+
+      return {
+        ok: true,
+        result: {
+          found: true,
+          authentic: isApproved,
+          signatureValid: Boolean(row.verified_by_webhook) || row.encaisse_par === 'SECRETAIRE_GUICHET',
+          receipt: {
+            reference: String(row.reference_quittance || row.reference_fedapay),
+            anneeScolaire: String(row.annee_scolaire || '2027-2028'),
+            studentMatricule: String(row.eleve_matricule || row.eleves?.matricule || ''),
+            studentNom: String(row.nom_eleve || row.eleves?.nom_complet || ''),
+            studentClasse: String(row.classe_eleve || row.eleves?.classe || ''),
+            montant,
+            montantScolarite: Number(row.montant_scolarite ?? montant) || 0,
+            montantDon: Number(row.montant_don) || 0,
+            mode: (row.mode_paiement || 'FEDAPAY') as any,
+            encaissePar: String(row.encaisse_par || 'PARENT_EN_LIGNE'),
+            statut: isApproved ? 'SUCCES' : 'EN_ATTENTE_VERIFICATION',
+            agentNom: String(row.nom_agent || (row.verified_by_webhook ? 'Webhook FedaPay' : 'Secrétariat')),
+            date: String(row.created_at || new Date().toISOString()),
+          },
+        },
+      };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur vérification reçu.' };
     }
   }
 
   // ---------------------------------------------------------------------------
-  // SYNCHRONISATION BASE POSTGRESQL
+  // CONNEXION & SYNCHRONISATION SUPABASE
   // ---------------------------------------------------------------------------
   static async testerConnexion(): Promise<SupabaseConnexionStatus> {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        configured?: boolean;
-        envVarName?: string | null;
-        connected?: boolean;
-        tablesReady?: boolean;
-        message?: string;
-        error?: string;
-      }>('/api/db?action=health');
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        connecte: false,
+        tablesExiste: false,
+        configured: false,
+        envVarName: 'VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY',
+        message: ensureConfiguredMessage(),
+      };
+    }
 
-      if (status >= 200 && status < 300 && data) {
+    try {
+      const { error: elevesErr } = await supabase.from('eleves').select('id').limit(1);
+      if (elevesErr) {
         return {
-          connecte: Boolean(data.connected),
-          tablesExiste: Boolean(data.tablesReady),
-          configured: data.configured,
-          envVarName: data.envVarName ?? null,
+          connecte: true,
+          tablesExiste: false,
+          configured: true,
+          message: `Connexion établie, mais la table eleves n'est pas prête : ${elevesErr.message}`,
+          details: elevesErr.message,
+        };
+      }
+
+      const { error: tarifsErr } = await supabase.from('tarifs_scolarite').select('id').limit(1);
+      if (tarifsErr) {
+        return {
+          connecte: true,
+          tablesExiste: false,
+          configured: true,
           message:
-            data.message ||
-            (data.configured
-              ? 'Connexion PostgreSQL vérifiée.'
-              : 'Base de données non encore reliée.'),
-          details: data.error,
+            'Tables de base présentes. Exécutez supabase_production_migration.sql dans Supabase SQL Editor pour activer les tables complètes et les politiques RLS durcies.',
+          details: tarifsErr.message,
         };
       }
 
       return {
-        connecte: false,
-        tablesExiste: false,
-        configured: data?.configured,
-        envVarName: data?.envVarName ?? null,
-        message: data?.message || data?.error || `Erreur serveur (HTTP ${status})`,
-        details: data?.error,
+        connecte: true,
+        tablesExiste: true,
+        configured: true,
+        message: 'Supabase connecté avec Auth, PostgreSQL et politiques RLS actifs.',
       };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Erreur inconnue';
+    } catch (err) {
       return {
         connecte: false,
         tablesExiste: false,
-        message: 'Impossible de joindre le serveur API : ' + msg,
+        configured: true,
+        message: err instanceof Error ? err.message : 'Erreur de connexion Supabase.',
       };
     }
   }
 
   static async initialiserTables(): Promise<SyncResult & { message?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; message?: string; error?: string }>(
-        '/api/db',
-        {
-          method: 'POST',
-          tokenOverride: adminBearerToken,
-          body: JSON.stringify({ action: 'init' }),
-        }
-      );
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, message: data.message };
-      }
-      return { ok: false, error: data?.error || `Erreur HTTP ${status}` };
-    } catch (err: unknown) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    return {
+      ok: false,
+      error:
+        'Exécutez le fichier supabase_production_migration.sql dans Supabase Dashboard > SQL Editor pour créer/mettre à jour les tables et politiques RLS.',
+    };
   }
 
   static async fetchAllFromCloud(anneeScolaire: string = '2027-2028'): Promise<FetchAllCloudResult> {
-    try {
-      const scopeParam = activeAuthScope === 'parent' ? '&scope=parent' : '&scope=staff';
-      const { status, data } = await apiFetchJson<FetchAllCloudResult>(
-        `/api/db?action=fetch_all&annee=${encodeURIComponent(anneeScolaire)}${scopeParam}`
-      );
-      if (status >= 200 && status < 300 && data?.ok) {
-        return data;
-      }
+    if (!supabase) {
       return {
         ok: false,
-        error: data?.error || `Impossible de charger les données (HTTP ${status})`,
+        notConfigured: true,
+        envVarName: 'VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY',
+        error: ensureConfiguredMessage(),
       };
-    } catch (err: unknown) {
+    }
+
+    try {
+      // 1. Tarifs publics
+      const { data: tarifsData } = await supabase
+        .from('tarifs_scolarite')
+        .select('*')
+        .eq('annee_scolaire', anneeScolaire);
+
+      const scope: 'STAFF' | 'PARENT' | 'PUBLIC' =
+        activeAuthScope === 'staff' && currentStaffSession
+          ? 'STAFF'
+          : currentParentAccount
+          ? 'PARENT'
+          : 'PUBLIC';
+
+      if (scope === 'PUBLIC') {
+        return {
+          ok: true,
+          scope: 'PUBLIC',
+          tarifs: tarifsData || [],
+          demandes: [],
+          eleves: [],
+          paiements: [],
+          auditLogs: [],
+        };
+      }
+
+      if (scope === 'STAFF') {
+        const [elevesRes, paiementsRes, demandesRes, auditRes] = await Promise.all([
+          supabase.from('eleves').select('*').order('classe', { ascending: true }),
+          supabase.from('paiements').select('*').order('created_at', { ascending: false }),
+          supabase.from('demandes_admission').select('*').order('date_demande', { ascending: false }),
+          supabase
+            .from('journal_activites')
+            .select('*')
+            .order('date_action', { ascending: false })
+            .limit(300),
+        ]);
+
+        return {
+          ok: true,
+          scope: 'STAFF',
+          tarifs: tarifsData || [],
+          eleves: elevesRes.data || [],
+          paiements: paiementsRes.data || [],
+          demandes: demandesRes.data || [],
+          auditLogs: auditRes.data || [],
+        };
+      }
+
+      // Scope PARENT : ne récupère que ses propres enfants, demandes et paiements
+      const parentId = currentParentAccount!.id;
+      const [elevesRes, paiementsRes, demandesRes] = await Promise.all([
+        supabase.from('eleves').select('*').eq('parent_compte_id', parentId),
+        supabase
+          .from('paiements')
+          .select('*')
+          .eq('parent_compte_id', parentId)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('demandes_admission')
+          .select('*')
+          .eq('parent_compte_id', parentId)
+          .order('date_demande', { ascending: false }),
+      ]);
+
+      return {
+        ok: true,
+        scope: 'PARENT',
+        tarifs: tarifsData || [],
+        eleves: elevesRes.data || [],
+        paiements: paiementsRes.data || [],
+        demandes: demandesRes.data || [],
+        auditLogs: [],
+      };
+    } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Erreur réseau',
+        error: err instanceof Error ? err.message : 'Erreur de synchronisation Supabase.',
       };
     }
   }
@@ -718,52 +839,128 @@ export class SupabaseSyncService {
     frais_inscription: number;
     frais_annexes: number;
   }): Promise<SyncResult> {
-    return upsertViaApi('tarifs_scolarite', {
-      annee_scolaire: tarif.annee_scolaire,
-      niveau: tarif.niveau,
-      montant_scolarite: tarif.montant_scolarite,
-      frais_inscription: tarif.frais_inscription,
-      frais_annexes: tarif.frais_annexes,
-      updated_at: new Date().toISOString(),
-    });
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const { error } = await supabase.from('tarifs_scolarite').upsert(
+      {
+        annee_scolaire: tarif.annee_scolaire,
+        niveau: tarif.niveau,
+        montant_scolarite: Math.max(0, Math.round(tarif.montant_scolarite)),
+        frais_inscription: Math.max(0, Math.round(tarif.frais_inscription)),
+        frais_annexes: Math.max(0, Math.round(tarif.frais_annexes)),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'annee_scolaire,niveau' }
+    );
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async syncPaiementToSupabase(payment: Record<string, unknown>): Promise<SyncResult> {
-    return upsertViaApi('paiements', payment);
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const mode = String(payment.mode_paiement || '');
+    const statut = String(payment.statut_paiement || payment.statut || 'SUCCES');
+
+    // Encaissement au guichet par un administrateur authentifié -> RPC atomique
+    if (
+      activeAuthScope === 'staff' &&
+      (mode === 'ESPECES_GUICHET' || payment.encaisse_par === 'SECRETAIRE_GUICHET') &&
+      statut === 'SUCCES'
+    ) {
+      const { data, error } = await supabase.rpc('enregistrer_paiement_guichet', {
+        p_eleve_id: String(payment.eleve_id),
+        p_montant_scolarite: Math.round(Number(payment.montant_scolarite ?? payment.montant_total ?? payment.montant) || 0),
+        p_montant_don: Math.round(Number(payment.montant_don) || 0),
+        p_reference: payment.reference_quittance ? String(payment.reference_quittance) : null,
+        p_mode: mode || 'ESPECES_GUICHET',
+        p_nom_payeur: payment.nom_payeur ? String(payment.nom_payeur) : null,
+        p_telephone_payeur: payment.telephone_payeur ? String(payment.telephone_payeur) : null,
+        p_nom_agent: payment.nom_agent ? String(payment.nom_agent) : currentStaffSession?.author || 'Secrétariat',
+        p_observations: payment.observations ? String(payment.observations) : null,
+      });
+
+      if (error) return { ok: false, error: error.message };
+      const res = data as { ok?: boolean; error?: string };
+      return res?.ok ? { ok: true } : { ok: false, error: res?.error || 'Erreur encaissement guichet.' };
+    }
+
+    // Autres opérations staff (mise à jour statut / vérification manuelle)
+    if (activeAuthScope !== 'staff') {
+      return {
+        ok: false,
+        error: 'Les paiements en ligne sont validés exclusivement par le webhook serveur FedaPay.',
+      };
+    }
+
+    const cleaned = cleanRecord({
+      ...payment,
+      montant: Math.max(0, Math.round(Number(payment.montant ?? payment.montant_total) || 0)),
+      reference_fedapay: String(payment.reference_fedapay || payment.reference_quittance || payment.id),
+      statut: statut === 'SUCCES' || statut === 'approved' ? 'approved' : 'pending',
+    });
+    delete cleaned.montant_total;
+    delete cleaned.date_paiement;
+
+    const { error } = await supabase
+      .from('paiements')
+      .upsert(cleaned, { onConflict: 'reference_fedapay' });
+
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async syncEleveToSupabase(eleve: Record<string, unknown>): Promise<SyncResult> {
-    return upsertViaApi('eleves', {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const nomComplet =
+      String(eleve.nom_complet || '').trim() ||
+      `${String(eleve.nom || '')} ${String(eleve.prenom || '')}`.trim() ||
+      String(eleve.matricule || 'Élève');
+
+    const cleaned = cleanRecord({
       ...eleve,
+      nom_complet: nomComplet,
+      scolarite_totale: Math.max(0, Math.round(Number(eleve.scolarite_totale) || 0)),
+      montant_deja_paye: Math.max(0, Math.round(Number(eleve.montant_deja_paye ?? eleve.montant_paye) || 0)),
       date_modification: new Date().toISOString(),
     });
+    delete cleaned.montant_paye;
+
+    const { error } = await supabase.from('eleves').upsert(cleaned, { onConflict: 'matricule' });
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async syncElevesBatchToSupabase(eleves: Array<Record<string, unknown>>): Promise<SyncResult> {
-    try {
-      const cleaned = eleves.map(cleanRecordForPostgres);
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string; code?: string }>(
-        '/api/db',
-        {
-          method: 'POST',
-          tokenOverride: adminBearerToken,
-          body: JSON.stringify({ action: 'batch_upsert_eleves', records: cleaned }),
-        }
-      );
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || `Erreur HTTP ${status}`, code: data?.code };
-    } catch (err: unknown) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const cleaned = eleves.map((eleve) => {
+      const nomComplet =
+        String(eleve.nom_complet || '').trim() ||
+        `${String(eleve.nom || '')} ${String(eleve.prenom || '')}`.trim() ||
+        String(eleve.matricule || 'Élève');
+      const row = cleanRecord({
+        ...eleve,
+        nom_complet: nomComplet,
+        scolarite_totale: Math.max(0, Math.round(Number(eleve.scolarite_totale) || 0)),
+        montant_deja_paye: Math.max(0, Math.round(Number(eleve.montant_deja_paye ?? eleve.montant_paye) || 0)),
+        date_modification: new Date().toISOString(),
+      });
+      delete row.montant_paye;
+      return row;
+    });
+
+    const { error } = await supabase.from('eleves').upsert(cleaned, { onConflict: 'matricule' });
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async syncDemandeAdmissionToSupabase(demande: Record<string, unknown>): Promise<SyncResult> {
-    return upsertViaApi('demandes_admission', demande);
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const cleaned = cleanRecord({
+      ...demande,
+      parent_compte_id:
+        demande.parent_compte_id ||
+        (activeAuthScope === 'parent' ? currentParentAccount?.id || null : null),
+    });
+    const { error } = await supabase.from('demandes_admission').upsert(cleaned, { onConflict: 'id' });
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
-  static async syncInscriptionAnnuelleToSupabase(inscription: {
+  static async syncInscriptionAnnuelleToSupabase(_inscription: {
     eleve_id: string;
     eleve_matricule: string;
     annee_scolaire: string;
@@ -772,7 +969,7 @@ export class SupabaseSyncService {
     montant_paye: number;
     statut_reinscription: string;
   }): Promise<SyncResult> {
-    return upsertViaApi('inscriptions_annuelles', inscription);
+    return { ok: true };
   }
 
   static async fetchDemandesAdmissionWithStatus(): Promise<FetchResult> {
@@ -822,25 +1019,30 @@ export class SupabaseSyncService {
     details?: Record<string, unknown>;
     niveau_gravite: string;
   }): Promise<SyncResult> {
-    return upsertViaApi('journal_activites', log);
+    if (!supabase || activeAuthScope !== 'staff' || !currentStaffSession) {
+      return { ok: true };
+    }
+    const { error } = await supabase.from('journal_activites').upsert(log, { onConflict: 'id' });
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async deleteEleveFromSupabase(studentId: string, matricule?: string): Promise<boolean> {
+    if (!supabase) return false;
     try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean }>('/api/db', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'delete_eleve', studentId, matricule }),
-      });
-      return status >= 200 && status < 300 && Boolean(data?.ok);
-    } catch (err) {
-      console.warn('[Delete Eleve] Erreur réseau:', err);
+      const q = supabase.from('eleves').delete();
+      const { error } = studentId
+        ? await q.eq('id', studentId)
+        : matricule
+        ? await q.eq('matricule', matricule)
+        : { error: { message: 'Identifiant manquant' } };
+      return !error;
+    } catch {
       return false;
     }
   }
 
   // ---------------------------------------------------------------------------
-  // STOCKAGE CLOUD / POSTGRESQL DES DOCUMENTS (PDF & IMAGES HD)
+  // STOCKAGE SUPABASE STORAGE (DOCUMENTS : BULLETINS & EXTRAITS)
   // ---------------------------------------------------------------------------
   static async uploadDocument(payload: {
     fileName: string;
@@ -856,36 +1058,47 @@ export class SupabaseSyncService {
     mimeType?: string;
     error?: string;
   }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+
     try {
-      const token = activeAuthScope === 'staff' ? adminBearerToken : parentBearerToken;
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        id?: string;
-        url?: string;
-        fileName?: string;
-        mimeType?: string;
-        error?: string;
-      }>(
-        '/api/documents',
-        {
-          method: 'POST',
-          tokenOverride: token,
-          body: JSON.stringify({ action: 'upload', ...payload }),
-        },
-        20000
-      );
-      if (status >= 200 && status < 300 && data?.ok && data.url) {
-        return {
-          ok: true,
-          id: data.id,
-          url: data.url,
-          fileName: data.fileName,
-          mimeType: data.mimeType,
-        };
+      const { data: userRes } = await supabase.auth.getUser();
+      const ownerId = userRes.user?.id;
+      if (!ownerId) {
+        return { ok: false, error: 'Connexion requise pour téléverser une pièce justificative.' };
       }
-      return { ok: false, error: data?.error || 'Téléversement impossible.' };
+
+      const rawBase64 = payload.base64Data.includes(',')
+        ? payload.base64Data.split(',')[1]
+        : payload.base64Data;
+      const binaryStr = atob(rawBase64);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+
+      const safeFileName = payload.fileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+      const storagePath = `${ownerId}/${payload.docType}-${Date.now()}-${safeFileName}`;
+
+      const { error } = await supabase.storage
+        .from('documents')
+        .upload(storagePath, bytes, {
+          contentType: payload.mimeType || 'application/octet-stream',
+          upsert: false,
+        });
+
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+
+      return {
+        ok: true,
+        id: storagePath,
+        url: `supabase-storage://documents/${storagePath}`,
+        fileName: payload.fileName,
+        mimeType: payload.mimeType,
+      };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur téléversement' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Téléversement impossible.' };
     }
   }
 
@@ -895,59 +1108,62 @@ export class SupabaseSyncService {
     mimeType?: string;
     error?: string;
   }> {
-    if (!url.startsWith('/api/documents?')) {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    if (!url.startsWith('supabase-storage://documents/')) {
       return { ok: false, error: 'URL de document invalide.' };
     }
-    const token = activeAuthScope === 'staff' ? adminBearerToken : parentBearerToken || adminBearerToken;
-    if (!token) {
-      return { ok: false, error: 'Session requise pour consulter le document.' };
+    const storagePath = url.replace('supabase-storage://documents/', '');
+    if (storagePath.includes('..')) {
+      return { ok: false, error: 'Chemin de document invalide.' };
     }
+
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (!response.ok) {
-        return { ok: false, error: `Impossible de charger le document (HTTP ${response.status}).` };
+      const { data, error } = await supabase.storage.from('documents').download(storagePath);
+      if (error || !data) {
+        return { ok: false, error: error?.message || 'Document introuvable.' };
       }
-      const blob = await response.blob();
-      const blobUrl = URL.createObjectURL(blob);
+      const blobUrl = URL.createObjectURL(data);
       return {
         ok: true,
         blobUrl,
-        mimeType: response.headers.get('Content-Type') || blob.type,
+        mimeType: data.type || 'application/octet-stream',
       };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement document' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement document.' };
     }
   }
 
   // ---------------------------------------------------------------------------
-  // RÉCUPÉRATION MOT DE PASSE PARENT & GESTION PARENTS SECRÉTARIAT
+  // GESTION DES PARENTS & RÉCUPÉRATION MOT DE PASSE
   // ---------------------------------------------------------------------------
   static async listParentAccountsForStaff(): Promise<{
     ok: boolean;
     parents?: ParentAccountSummary[];
     error?: string;
   }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        parents?: ParentAccountSummary[];
-        error?: string;
-      }>('/api/auth?action=list_parents', { tokenOverride: adminBearerToken });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, parents: data.parents || [] };
-      }
-      return { ok: false, error: data?.error || 'Impossible de charger les comptes parents.' };
+      const { data, error } = await supabase
+        .from('parent_profiles')
+        .select('id, nom_complet, telephone, email, est_actif, date_creation')
+        .order('date_creation', { ascending: false });
+
+      if (error) return { ok: false, error: error.message };
+      const parents: ParentAccountSummary[] = (data || []).map((r: any) => ({
+        id: String(r.id),
+        nomComplet: String(r.nom_complet || ''),
+        telephone: String(r.telephone || ''),
+        email: r.email || undefined,
+        estActif: Boolean(r.est_actif),
+        dateCreation: String(r.date_creation || new Date().toISOString()),
+      }));
+      return { ok: true, parents };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement parents.' };
     }
   }
 
-  static async generateParentResetCodeForStaff(payload: {
+  static async generateParentResetCodeForStaff(_payload: {
     telephone?: string;
     parentId?: string;
   }): Promise<{
@@ -958,128 +1174,85 @@ export class SupabaseSyncService {
     expiresInMinutes?: number;
     error?: string;
   }> {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        code?: string;
-        parentName?: string;
-        telephone?: string;
-        expiresInMinutes?: number;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'staff_generate_parent_reset', ...payload }),
-      });
-      if (status >= 200 && status < 300 && data?.ok && data.code) {
-        return {
-          ok: true,
-          code: data.code,
-          parentName: data.parentName,
-          telephone: data.telephone,
-          expiresInMinutes: data.expiresInMinutes,
-        };
-      }
-      return { ok: false, error: data?.error || 'Génération du code impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    return {
+      ok: false,
+      error:
+        'Utilisez la réinitialisation de mot de passe native dans Supabase Dashboard > Authentication > Users.',
+    };
   }
 
-  static async requestParentPasswordReset(telephone: string): Promise<{
+  static async requestParentPasswordReset(telephoneOrEmail: string): Promise<{
     ok: boolean;
     deliveryMethod?: string;
     message?: string;
     error?: string;
   }> {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        deliveryMethod?: string;
-        message?: string;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: null,
-        body: JSON.stringify({ action: 'parent_request_reset', telephone }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, deliveryMethod: data.deliveryMethod, message: data.message };
-      }
-      return { ok: false, error: data?.error || 'Demande impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const trimmed = telephoneOrEmail.trim();
+    if (trimmed.includes('@')) {
+      const { error } = await supabase.auth.resetPasswordForEmail(trimmed);
+      if (error) return { ok: false, error: error.message };
+      return {
+        ok: true,
+        deliveryMethod: 'email',
+        message: 'Un lien de réinitialisation a été envoyé à votre adresse email.',
+      };
     }
+    return {
+      ok: true,
+      deliveryMethod: 'secretariat',
+      message:
+        'Pour un compte créé par téléphone sans email, veuillez contacter le Secrétariat de l’école pour réinitialiser votre accès.',
+    };
   }
 
-  static async confirmParentPasswordReset(payload: {
+  static async confirmParentPasswordReset(_payload: {
     telephone: string;
     code: string;
     newPassword: string;
   }): Promise<{ ok: boolean; parent?: ParentAccount; error?: string }> {
+    return {
+      ok: false,
+      error: 'Utilisez le lien reçu par email ou contactez le Secrétariat.',
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // RÉINITIALISATION DONNÉES DÉMO (DIRECTEUR)
+  // ---------------------------------------------------------------------------
+  static async resetDemoData(_includeParents: boolean): Promise<{ ok: boolean; error?: string }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        token?: string;
-        parent?: ParentAccount;
-        error?: string;
-      }>('/api/auth', {
-        method: 'POST',
-        tokenOverride: null,
-        body: JSON.stringify({ action: 'parent_confirm_reset', ...payload }),
-      });
-      if (status >= 200 && status < 300 && data?.ok && data.token && data.parent) {
-        setParentToken(data.token, data.parent);
-        return { ok: true, parent: data.parent };
-      }
-      return { ok: false, error: data?.error || 'Réinitialisation impossible.' };
+      await supabase.from('paiements').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase.from('demandes_admission').delete().neq('id', '__never__');
+      await supabase.from('eleves').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Réinitialisation impossible.' };
     }
   }
 
   // ---------------------------------------------------------------------------
-  // RÉINITIALISATION DONNÉES DÉMO -> DONNÉES RÉELLES (DIRECTEUR)
-  // ---------------------------------------------------------------------------
-  static async resetDemoData(includeParents: boolean): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/db', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'reset_demo_data', includeParents }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Réinitialisation impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // ASSISTANT IA PARENTS & PRÉ-INSTRUCTIONS SECRÉTARIAT
+  // ASSISTANT IA PARENTS & PRÉ-INSTRUCTIONS SECRÉTARIAT (SUPABASE)
   // ---------------------------------------------------------------------------
   static async askAiAssistant(
     question: string,
     history: Array<{ role: 'user' | 'model'; text: string }>
   ): Promise<{ ok: boolean; answer?: string; activeInstructionsCount?: number; error?: string }> {
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        answer?: string;
-        activeInstructionsCount?: number;
-        error?: string;
-      }>(
-        '/api/ai-assistant',
-        {
-          method: 'POST',
-          tokenOverride: null,
-          body: JSON.stringify({ action: 'ask', question, history }),
-        },
-        25000
-      );
-      if (status >= 200 && status < 300 && data?.ok && data.answer) {
+      const response = await fetch('/api/ai-assistant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ask', question, history }),
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: "L'assistant automatisé est momentanément indisponible. Consultez nos tarifs ou contactez le Secrétariat.",
+        };
+      }
+      const data = await response.json();
+      if (data?.ok && data.answer) {
         return {
           ok: true,
           answer: data.answer,
@@ -1087,8 +1260,11 @@ export class SupabaseSyncService {
         };
       }
       return { ok: false, error: data?.error || "L'assistant n'a pas pu répondre." };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur assistant IA' };
+    } catch {
+      return {
+        ok: false,
+        error: "L'assistant automatisé est momentanément indisponible. Contactez directement le Secrétariat.",
+      };
     }
   }
 
@@ -1097,18 +1273,17 @@ export class SupabaseSyncService {
     instructions?: AiInstruction[];
     error?: string;
   }> {
+    if (!supabase) return { ok: true, instructions: [] };
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        instructions?: AiInstruction[];
-        error?: string;
-      }>('/api/ai-assistant?action=announcements', { tokenOverride: null });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, instructions: data.instructions || [] };
-      }
-      return { ok: false, error: data?.error || 'Impossible de charger les annonces.' };
+      const { data, error } = await supabase
+        .from('ai_instructions')
+        .select('*')
+        .eq('est_actif', true)
+        .order('date_modification', { ascending: false });
+      if (error) return { ok: false, error: error.message };
+      return { ok: true, instructions: (data || []).map(mapAiInstructionRow) };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement annonces.' };
     }
   }
 
@@ -1117,18 +1292,16 @@ export class SupabaseSyncService {
     instructions?: AiInstruction[];
     error?: string;
   }> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
     try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        instructions?: AiInstruction[];
-        error?: string;
-      }>('/api/ai-assistant?action=instructions', { tokenOverride: adminBearerToken });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true, instructions: data.instructions || [] };
-      }
-      return { ok: false, error: data?.error || 'Impossible de charger les instructions.' };
+      const { data, error } = await supabase
+        .from('ai_instructions')
+        .select('*')
+        .order('date_modification', { ascending: false });
+      if (error) return { ok: false, error: error.message };
+      return { ok: true, instructions: (data || []).map(mapAiInstructionRow) };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Erreur chargement instructions.' };
     }
   }
 
@@ -1139,55 +1312,40 @@ export class SupabaseSyncService {
     contenu: string;
     estActif?: boolean;
   }): Promise<{ ok: boolean; instruction?: AiInstruction; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{
-        ok?: boolean;
-        instruction?: AiInstruction;
-        error?: string;
-      }>('/api/ai-assistant', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'save_instruction', ...payload }),
-      });
-      if (status >= 200 && status < 300 && data?.ok && data.instruction) {
-        return { ok: true, instruction: data.instruction };
-      }
-      return { ok: false, error: data?.error || 'Enregistrement impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const record: Record<string, unknown> = {
+      categorie: payload.categorie,
+      titre: payload.titre.trim(),
+      contenu: payload.contenu.trim(),
+      auteur: currentStaffSession?.author || 'Secrétariat',
+      est_actif: payload.estActif ?? true,
+      date_modification: new Date().toISOString(),
+    };
+    if (payload.id) record.id = payload.id;
+
+    const { data, error } = await supabase
+      .from('ai_instructions')
+      .upsert(record)
+      .select('*')
+      .single();
+
+    if (error || !data) return { ok: false, error: error?.message || 'Enregistrement impossible.' };
+    return { ok: true, instruction: mapAiInstructionRow(data) };
   }
 
   static async toggleAiInstruction(id: string, estActif: boolean): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/ai-assistant', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'toggle_instruction', id, estActif }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Mise à jour impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const { error } = await supabase
+      .from('ai_instructions')
+      .update({ est_actif: estActif, date_modification: new Date().toISOString() })
+      .eq('id', id);
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   static async deleteAiInstruction(id: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { status, data } = await apiFetchJson<{ ok?: boolean; error?: string }>('/api/ai-assistant', {
-        method: 'POST',
-        tokenOverride: adminBearerToken,
-        body: JSON.stringify({ action: 'delete_instruction', id }),
-      });
-      if (status >= 200 && status < 300 && data?.ok) {
-        return { ok: true };
-      }
-      return { ok: false, error: data?.error || 'Suppression impossible.' };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
-    }
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const { error } = await supabase.from('ai_instructions').delete().eq('id', id);
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 }
 

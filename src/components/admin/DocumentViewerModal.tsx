@@ -86,7 +86,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
       return;
     }
 
-    if (!rawDocUrl.startsWith('/api/documents?')) {
+    if (!rawDocUrl.startsWith('supabase-storage://documents/')) {
       const mime = rawDocUrl.startsWith('data:application/pdf')
         ? 'application/pdf'
         : rawDocUrl.startsWith('data:image/')

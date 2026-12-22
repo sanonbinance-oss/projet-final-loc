@@ -3,16 +3,21 @@ import { Student, AdmissionRequest, Payment, TuitionTariff, AuditLog, PaymentSta
 export const Mappers = {
   // --- ÉLÈVES ---
   eleveFromSupabase(row: any): Student {
+    const fullName = String(row.nom_complet || '').trim();
+    const fallbackParts = fullName ? fullName.split(/\s+/) : [];
+    const fallbackNom = fallbackParts[0] || '';
+    const fallbackPrenom = fallbackParts.slice(1).join(' ');
+
     return {
       id: row.id,
       matricule: row.matricule,
-      nom: row.nom || '',
-      prenom: row.prenom || '',
+      nom: row.nom || fallbackNom,
+      prenom: row.prenom || fallbackPrenom,
       dateNaissance: row.date_naissance || '',
       classe: row.classe || '',
       anneeScolaire: row.annee_scolaire || '2027-2028',
       scolariteTotale: Number(row.scolarite_totale) || 0,
-      montantPaye: Number(row.montant_paye) || 0,
+      montantPaye: Number(row.montant_deja_paye ?? row.montant_paye) || 0,
       parentCompteId: row.parent_compte_id || undefined,
       nomParent: row.nom_parent || '',
       telephoneParent: row.telephone_parent || '',
@@ -39,17 +44,19 @@ export const Mappers = {
   },
 
   eleveToSupabase(s: Student): Record<string, unknown> {
+    const nomComplet = `${s.nom || ''} ${s.prenom || ''}`.trim() || s.matricule;
     return {
       id: s.id,
       matricule: s.matricule,
+      nom_complet: nomComplet,
       nom: s.nom,
       prenom: s.prenom,
       date_naissance: s.dateNaissance || null,
       classe: s.classe,
       annee_scolaire: s.anneeScolaire || '2027-2028',
-      scolarite_totale: s.scolariteTotale,
-      montant_paye: s.montantPaye || 0,
-      montant_don_total: s.montantDonTotal || 0,
+      scolarite_totale: Math.max(0, Math.round(Number(s.scolariteTotale) || 0)),
+      montant_deja_paye: Math.max(0, Math.round(Number(s.montantPaye) || 0)),
+      montant_don_total: Math.max(0, Math.round(Number(s.montantDonTotal) || 0)),
       parent_compte_id: s.parentCompteId || null,
       nom_parent: s.nomParent,
       telephone_parent: s.telephoneParent,
@@ -163,7 +170,8 @@ export const Mappers = {
   paiementFromSupabase(row: any): Payment {
     const rawObs: string = row.observations || '';
     const hasPendingMarker = rawObs.includes('[EN_ATTENTE_VERIFICATION]');
-    let mappedStatut: PaymentStatus = (row.statut_paiement as PaymentStatus) || 'SUCCES';
+    const rawStatut = row.statut_paiement || (String(row.statut || '').toLowerCase() === 'approved' ? 'SUCCES' : '');
+    let mappedStatut: PaymentStatus = (rawStatut as PaymentStatus) || 'SUCCES';
     if (mappedStatut === 'EN_COURS' && hasPendingMarker) {
       mappedStatut = 'EN_ATTENTE_VERIFICATION';
     }
@@ -175,45 +183,51 @@ export const Mappers = {
       motifRejet = m ? m[1].trim() : cleanedObs;
     }
 
+    const montantVal = Number(row.montant_total ?? row.montant) || 0;
+    const refVal = row.reference_quittance || row.reference_fedapay || row.id;
+
     return {
       id: row.id,
-      reference: row.reference_quittance,
+      reference: String(refVal),
       parentCompteId: row.parent_compte_id || undefined,
       studentId: row.eleve_id,
-      studentMatricule: row.eleve_matricule,
-      studentNom: row.nom_eleve,
-      studentClasse: row.classe_eleve,
+      studentMatricule: row.eleve_matricule || '',
+      studentNom: row.nom_eleve || '',
+      studentClasse: row.classe_eleve || '',
       anneeScolaire: row.annee_scolaire || '2027-2028',
-      montant: Number(row.montant_total) || 0,
-      montantScolarite: Number(row.montant_scolarite) || 0,
+      montant: montantVal,
+      montantScolarite: Number(row.montant_scolarite ?? montantVal) || 0,
       montantDon: Number(row.montant_don) || 0,
-      mode: row.mode_paiement,
-      encaissePar: row.encaisse_par,
+      mode: row.mode_paiement || 'ESPECES_GUICHET',
+      encaissePar: row.encaisse_par || 'PARENT_EN_LIGNE',
       statut: mappedStatut,
       codeOtp: row.code_validation_otp || undefined,
       qrSignature: row.qr_signature || undefined,
       motifRejetPaiement: motifRejet,
-      nomPayeur: row.nom_payeur,
+      nomPayeur: row.nom_payeur || '',
       telephonePayeur: row.telephone_payeur || undefined,
       agentNom: row.nom_agent || undefined,
-      date: row.date_paiement || new Date().toISOString(),
+      date: row.date_paiement || row.created_at || new Date().toISOString(),
       notes: cleanedObs || undefined,
     };
   },
 
   paiementToSupabase(p: Payment): Record<string, unknown> {
+    const isApproved = (p.statut || 'SUCCES') === 'SUCCES';
     return {
       id: p.id,
+      eleve_id: p.studentId,
+      montant: Math.max(0, Math.round(Number(p.montant) || 0)),
+      reference_fedapay: p.reference,
       reference_quittance: p.reference,
+      statut: isApproved ? 'approved' : 'pending',
       annee_scolaire: p.anneeScolaire || '2027-2028',
       parent_compte_id: p.parentCompteId || null,
-      eleve_id: p.studentId,
       eleve_matricule: p.studentMatricule,
       nom_eleve: p.studentNom,
       classe_eleve: p.studentClasse,
-      montant_total: p.montant,
-      montant_scolarite: p.montantScolarite,
-      montant_don: p.montantDon || 0,
+      montant_scolarite: Math.max(0, Math.round(Number(p.montantScolarite) || 0)),
+      montant_don: Math.max(0, Math.round(Number(p.montantDon) || 0)),
       mode_paiement: p.mode,
       encaisse_par: p.encaissePar,
       statut_paiement: p.statut || 'SUCCES',
@@ -222,7 +236,7 @@ export const Mappers = {
       telephone_payeur: p.telephonePayeur || null,
       nom_agent: p.agentNom || null,
       observations: p.notes || null,
-      date_paiement: p.date || new Date().toISOString(),
+      created_at: p.date || new Date().toISOString(),
     };
   },
 

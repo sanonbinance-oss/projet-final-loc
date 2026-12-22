@@ -24,8 +24,7 @@ import { ReceiptModal } from './components/ReceiptModal';
 import { ReceiptVerifyModal } from './components/ReceiptVerifyModal';
 import { SyncService } from './services/sync';
 import {
-  clearParentToken,
-  clearSecretaryToken,
+  SupabaseSyncService,
   getParentAccount,
   getStaffSession,
   setActiveAuthScope,
@@ -101,18 +100,36 @@ export default function App() {
     setReadMessageIds(getReadMessageIds());
   }, []);
 
-  // Initialize Realtime synchronization on app mount
+  // Initialize Supabase Auth session restoration & sync on mount
   useEffect(() => {
-    setActiveAuthScope(isAdminRoute && adminAuthenticated ? 'staff' : 'parent');
-    SchoolStore.setScope(
-      isAdminRoute && adminAuthenticated
-        ? 'staff'
-        : parentAccount
-        ? `parent:${parentAccount.id}`
-        : 'public'
-    );
-    SyncService.initialiser();
+    let cancelled = false;
+    void (async () => {
+      const restoredStaff = await SupabaseSyncService.restoreAdminSession();
+      if (!cancelled && restoredStaff) {
+        setStaffSession(restoredStaff);
+        setAdminAuthenticated(true);
+        setActiveAuthScope('staff');
+        SchoolStore.setScope('staff');
+        void SyncService.initialiser();
+        return;
+      }
+
+      const restoredParent = await SupabaseSyncService.restoreParentSession();
+      if (!cancelled && restoredParent) {
+        setParentAccount(restoredParent);
+        setActiveAuthScope('parent');
+        SchoolStore.setScope(`parent:${restoredParent.id}`);
+      } else if (!cancelled) {
+        setActiveAuthScope('parent');
+        SchoolStore.setScope('public');
+      }
+      if (!cancelled) {
+        void SyncService.initialiser();
+      }
+    })();
+
     return () => {
+      cancelled = true;
       SyncService.arreter();
     };
   }, []);
@@ -180,7 +197,7 @@ export default function App() {
   };
 
   const handleParentLogout = useCallback(() => {
-    clearParentToken();
+    void SupabaseSyncService.signOutParent();
     setParentAccount(null);
     setActiveAuthScope('parent');
     SchoolStore.setScope('public');
@@ -211,7 +228,7 @@ export default function App() {
   };
 
   const handleAdminLogout = () => {
-    clearSecretaryToken();
+    void SupabaseSyncService.signOutAdmin();
     setStaffSession(null);
     setAdminAuthenticated(false);
     setIsAdminRoute(false);

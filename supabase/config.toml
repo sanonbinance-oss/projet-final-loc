@@ -1,0 +1,7 @@
+project_id = "edupay-scolarite"
+
+[functions.fedapay-webhook]
+# FedaPay appelle ce webhook directement sans JWT Supabase.
+# L'authenticité est vérifiée via HMAC-SHA256 (X-FEDAPAY-SIGNATURE)
+# et une re-vérification serveur auprès de l'API FedaPay avec FEDAPAY_SECRET_KEY.
+verify_jwt = false

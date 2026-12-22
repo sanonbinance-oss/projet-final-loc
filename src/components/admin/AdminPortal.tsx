@@ -13,7 +13,8 @@ import {
   Users,
   Bot,
   BarChart3,
-  ClipboardList
+  ClipboardList,
+  Database
 } from 'lucide-react';
 import { AdminTab, AdmissionRequest, Payment, StaffSession, Student } from '../../types';
 import { DEFAULT_SCHOOL_INFO, CURRENT_SCHOOL_YEAR } from '../../services/store';
@@ -31,6 +32,7 @@ import { TarifsTab } from './TarifsTab';
 import { AuditTab } from './AuditTab';
 import { StaffManagementTab } from './StaffManagementTab';
 import { AiInstructionsTab } from './AiInstructionsTab';
+import { SupabaseAdminTab } from './SupabaseAdminTab';
 
 interface AdminPortalProps {
   students: Student[];
@@ -270,6 +272,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           {!isCashierOnly && (
             <button
+              onClick={() => setActiveTab('supabase')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'supabase'
+                  ? 'bg-emerald-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>Supabase &amp; FedaPay</span>
+            </button>
+          )}
+
+          {!isCashierOnly && (
+            <button
               onClick={() => setActiveTab('api')}
               className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                 activeTab === 'api'
@@ -372,6 +388,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         {activeTab === 'ia' && !isCashierOnly && (
           <AiInstructionsTab staffSession={resolvedStaffSession} />
         )}
+
+        {activeTab === 'supabase' && !isCashierOnly && <SupabaseAdminTab />}
 
         {activeTab === 'api' && !isCashierOnly && <ApiConfigTab />}
       </main>
