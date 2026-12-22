@@ -219,7 +219,9 @@ export const SupabaseAdminTab: React.FC = () => {
     );
   });
 
-  const totalEncaisse = paiements.reduce((sum, p) => sum + (Number(p.montant) || 0), 0);
+  const totalEncaisse = paiements
+    .filter((p) => String(p.statut || '').toLowerCase() === 'approved')
+    .reduce((sum, p) => sum + (Number(p.montant) || 0), 0);
 
   return (
     <div className="space-y-6">

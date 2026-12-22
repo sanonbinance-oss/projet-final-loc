@@ -15,9 +15,12 @@ import {
 import {
   type EleveRecord,
   type PaiementRecord,
+  type TarifRecord,
   isSupabaseConfigured,
   searchEleves,
   getEleveById,
+  getEleveByMatricule,
+  getTarifForClasseFromSupabase,
   getPaiementsByEleve,
   getPaiementByReference,
   waitForWebhookPaymentConfirmation,
@@ -27,6 +30,8 @@ import { FedapayReceiptModal } from '../FedapayReceiptModal';
 
 interface SupabaseFedapayPortalProps {
   mode?: 'paiement' | 'historique';
+  initialStudentQuery?: string | null;
+  onInitialStudentConsumed?: () => void;
 }
 
 function formatFcfa(value: number): string {
@@ -35,6 +40,8 @@ function formatFcfa(value: number): string {
 
 export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
   mode = 'paiement',
+  initialStudentQuery,
+  onInitialStudentConsumed,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<EleveRecord[]>([]);
@@ -43,6 +50,8 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
   const [searchError, setSearchError] = useState('');
 
   const [selectedEleve, setSelectedEleve] = useState<EleveRecord | null>(null);
+  const [officialTarif, setOfficialTarif] = useState<TarifRecord | null>(null);
+  const [isLoadingTarif, setIsLoadingTarif] = useState(false);
   const [paiements, setPaiements] = useState<PaiementRecord[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
 
@@ -66,18 +75,67 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
     }
   }, []);
 
+  const loadTarifAndSetAmount = useCallback(async (eleve: EleveRecord) => {
+    setIsLoadingTarif(true);
+    const tarifRes = await getTarifForClasseFromSupabase(eleve.classe);
+    setIsLoadingTarif(false);
+    const foundTarif = tarifRes.data || null;
+    setOfficialTarif(foundTarif);
+
+    const tarifTotal = foundTarif ? foundTarif.total_exigible : eleve.scolarite_totale;
+    const exigible = Math.max(0, tarifTotal - eleve.montant_deja_paye);
+    setMontantInput(exigible > 0 ? String(exigible) : '');
+  }, []);
+
   const refreshSelectedEleve = useCallback(
     async (eleveId: string) => {
       const res = await getEleveById(eleveId);
       if (res.data) {
         setSelectedEleve(res.data);
-        const reste = Math.max(0, res.data.scolarite_totale - res.data.montant_deja_paye);
-        setMontantInput(reste > 0 ? String(Math.min(reste, 50000)) : '');
+        await loadTarifAndSetAmount(res.data);
       }
       await loadHistory(eleveId);
     },
-    [loadHistory]
+    [loadHistory, loadTarifAndSetAmount]
   );
+
+  // Auto-sélection quand le parent clique depuis un message de validation ou un dossier Ancien Élève
+  useEffect(() => {
+    if (!initialStudentQuery || !isSupabaseConfigured) return;
+    const q = initialStudentQuery.trim();
+    if (!q) return;
+
+    void (async () => {
+      setIsSearching(true);
+      setSearchError('');
+      let found: EleveRecord | null = null;
+      const byMat = await getEleveByMatricule(q);
+      if (byMat.data) {
+        found = byMat.data;
+      } else {
+        const res = await searchEleves(q);
+        if (res.data.length === 1) {
+          found = res.data[0];
+        } else if (res.data.length > 1) {
+          setSearchQuery(q);
+          setSearchResults(res.data);
+          setHasSearched(true);
+        } else if (res.error) {
+          setSearchError(res.error);
+        }
+      }
+      setIsSearching(false);
+      if (found) {
+        setSelectedEleve(found);
+        setSearchQuery('');
+        setSearchResults([]);
+        setHasSearched(false);
+        await loadTarifAndSetAmount(found);
+        void loadHistory(found.id);
+      }
+      onInitialStudentConsumed?.();
+    })();
+  }, [initialStudentQuery, loadHistory, loadTarifAndSetAmount, onInitialStudentConsumed]);
 
   // Live debounced search on Supabase `eleves`
   useEffect(() => {
@@ -134,18 +192,44 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
     setPaymentSuccess('');
     setSearchResults([]);
     setHasSearched(false);
-    const reste = Math.max(0, eleve.scolarite_totale - eleve.montant_deja_paye);
-    setMontantInput(reste > 0 ? String(Math.min(reste, 50000)) : '');
+    void loadTarifAndSetAmount(eleve);
     void loadHistory(eleve.id);
   };
 
+  const tarifOfficielClasse = selectedEleve
+    ? officialTarif
+      ? officialTarif.total_exigible
+      : selectedEleve.scolarite_totale
+    : 0;
   const resteAPayer = selectedEleve
-    ? Math.max(0, selectedEleve.scolarite_totale - selectedEleve.montant_deja_paye)
+    ? Math.max(0, tarifOfficielClasse - selectedEleve.montant_deja_paye)
     : 0;
   const pctPaye =
-    selectedEleve && selectedEleve.scolarite_totale > 0
-      ? Math.min(100, Math.round((selectedEleve.montant_deja_paye / selectedEleve.scolarite_totale) * 100))
+    selectedEleve && tarifOfficielClasse > 0
+      ? Math.min(100, Math.round((selectedEleve.montant_deja_paye / tarifOfficielClasse) * 100))
       : 0;
+
+  // Validation stricte en temps réel selon la Grille des Tarifs officielle
+  const montantSaisiNum = montantInput.trim() === '' ? NaN : Math.round(Number(montantInput));
+  let montantValidationError = '';
+  if (selectedEleve && resteAPayer > 0) {
+    if (!Number.isFinite(montantSaisiNum) || montantSaisiNum <= 0) {
+      montantValidationError = `Veuillez saisir le montant officiel fixé pour la classe de ${selectedEleve.classe} (${formatFcfa(resteAPayer)}).`;
+    } else if (montantSaisiNum < resteAPayer) {
+      montantValidationError =
+        selectedEleve.montant_deja_paye > 0
+          ? `Montant insuffisant : le reste à payer officiel pour la classe de ${selectedEleve.classe} est de ${formatFcfa(resteAPayer)} (tarif annuel : ${formatFcfa(tarifOfficielClasse)}).`
+          : `Montant insuffisant : le tarif officiel fixé pour la classe de ${selectedEleve.classe} est de ${formatFcfa(tarifOfficielClasse)}.`;
+    } else if (montantSaisiNum > resteAPayer) {
+      montantValidationError = `Montant invalide : le montant saisi (${formatFcfa(montantSaisiNum)}) dépasse le montant exigible pour la classe de ${selectedEleve.classe} (${formatFcfa(resteAPayer)}).`;
+    }
+  }
+  const isPaymentBlocked =
+    isSavingPayment ||
+    isLoadingTarif ||
+    !isFedapayConfigured ||
+    resteAPayer <= 0 ||
+    Boolean(montantValidationError);
 
   const handlePayWithFedaPay = (e: React.FormEvent) => {
     e.preventDefault();
@@ -157,15 +241,15 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
       return;
     }
 
-    const montantSaisi = Math.round(Number(montantInput));
-    if (!Number.isFinite(montantSaisi) || montantSaisi <= 0) {
-      setPaymentError('Veuillez saisir un montant valide supérieur à 0 FCFA.');
+    if (montantValidationError) {
+      setPaymentError(montantValidationError);
       return;
     }
 
-    if (montantSaisi > resteAPayer) {
+    const montantSaisi = Math.round(Number(montantInput));
+    if (!Number.isFinite(montantSaisi) || montantSaisi <= 0 || montantSaisi !== resteAPayer) {
       setPaymentError(
-        `Le montant saisi (${formatFcfa(montantSaisi)}) ne peut pas dépasser le reste à payer (${formatFcfa(resteAPayer)}).`
+        `Montant insuffisant : le tarif officiel fixé pour la classe de ${selectedEleve.classe} est de ${formatFcfa(tarifOfficielClasse)}.`
       );
       return;
     }
@@ -175,6 +259,8 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
     launchFedaPayCheckout({
       eleve: eleveSnapshot,
       montantSaisi,
+      montantExige: resteAPayer,
+      tarifOfficielClasse,
       onError: (msg) => {
         setPaymentError(msg);
       },
@@ -215,8 +301,8 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
 
         await loadHistory(refreshedEleve.id);
 
-        const nextReste = Math.max(0, refreshedEleve.scolarite_totale - refreshedEleve.montant_deja_paye);
-        setMontantInput(nextReste > 0 ? String(Math.min(nextReste, 50000)) : '');
+        const nextReste = Math.max(0, tarifOfficielClasse - refreshedEleve.montant_deja_paye);
+        setMontantInput(nextReste > 0 ? String(nextReste) : '');
 
         // Ouvre immédiatement le reçu imprimable / téléchargeable
         setActiveReceipt({
@@ -429,9 +515,11 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-center">
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
-                <span className="text-[11px] text-slate-500 block">Scolarité totale</span>
+                <span className="text-[11px] text-slate-500 block">
+                  {officialTarif ? `Tarif officiel ${officialTarif.niveau}` : 'Scolarité totale'}
+                </span>
                 <span className="text-sm font-mono font-extrabold text-slate-900 block mt-0.5">
-                  {formatFcfa(selectedEleve.scolarite_totale)}
+                  {isLoadingTarif ? '...' : formatFcfa(tarifOfficielClasse)}
                 </span>
               </div>
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
@@ -511,53 +599,30 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <label className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                        Montant à régler (FCFA)
+                        Montant officiel exigible (FCFA)
                       </label>
-                      <span className="text-xs text-slate-500 font-mono">
-                        Max : {formatFcfa(resteAPayer)}
+                      <span className="text-xs text-emerald-800 font-bold font-mono">
+                        Fixé : {formatFcfa(resteAPayer)}
                       </span>
                     </div>
 
                     <div className="flex flex-wrap gap-2 mb-3">
-                      {[25000, 50000, 75000]
-                        .filter((v) => v < resteAPayer)
-                        .map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            onClick={() => {
-                              setMontantInput(String(preset));
-                              setPaymentError('');
-                            }}
-                            className={`px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer transition-colors ${
-                              Number(montantInput) === preset
-                                ? 'bg-slate-900 text-white border-slate-900'
-                                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                            }`}
-                          >
-                            {preset.toLocaleString('fr-FR')} F
-                          </button>
-                        ))}
                       <button
                         type="button"
                         onClick={() => {
                           setMontantInput(String(resteAPayer));
                           setPaymentError('');
                         }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer transition-colors ${
-                          Number(montantInput) === resteAPayer
-                            ? 'bg-emerald-700 text-white border-emerald-700'
-                            : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-                        }`}
+                        className="px-3.5 py-2 text-xs font-bold rounded-lg border cursor-pointer transition-colors bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300"
                       >
-                        Tout le solde ({formatFcfa(resteAPayer)})
+                        Appliquer le tarif officiel {selectedEleve.classe} : {formatFcfa(resteAPayer)}
                       </button>
                     </div>
 
                     <div className="relative">
                       <input
                         type="number"
-                        min={1}
+                        min={resteAPayer}
                         max={resteAPayer}
                         step={1}
                         required
@@ -566,18 +631,29 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
                           setMontantInput(e.target.value);
                           setPaymentError('');
                         }}
-                        placeholder="Ex : 50000"
-                        className="w-full pl-4 pr-16 py-3 text-lg font-mono font-extrabold text-slate-900 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+                        placeholder={String(resteAPayer)}
+                        className={`w-full pl-4 pr-16 py-3 text-lg font-mono font-extrabold text-slate-900 rounded-xl border focus:outline-none focus:ring-2 ${
+                          montantValidationError
+                            ? 'border-rose-500 bg-rose-50/40 focus:ring-rose-500 focus:border-rose-500'
+                            : 'border-slate-300 focus:ring-emerald-600 focus:border-emerald-600'
+                        }`}
                       />
                       <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-bold font-mono text-slate-500">
                         FCFA
                       </span>
                     </div>
+
+                    {montantValidationError && (
+                      <div className="mt-2.5 p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs font-bold text-rose-800 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <span>{montantValidationError}</span>
+                      </div>
+                    )}
                   </div>
 
                   <button
                     type="submit"
-                    disabled={isSavingPayment || !isFedapayConfigured}
+                    disabled={isPaymentBlocked}
                     className="w-full py-3.5 px-5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-400 disabled:cursor-not-allowed text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
                   >
                     {isSavingPayment ? (

@@ -4,10 +4,23 @@ export interface EleveRecord {
   id: string;
   matricule: string;
   nom_complet: string;
+  nom?: string | null;
+  prenom?: string | null;
   classe: string;
   scolarite_totale: number;
   montant_deja_paye: number;
   telephone_parent: string;
+  parent_compte_id?: string | null;
+}
+
+export interface TarifRecord {
+  id: string;
+  annee_scolaire: string;
+  niveau: string;
+  montant_scolarite: number;
+  frais_inscription: number;
+  frais_annexes: number;
+  total_exigible: number;
 }
 
 export interface PaiementRecord {
@@ -102,8 +115,31 @@ function requireClient(): SupabaseClient {
  * afin d'éviter toute altération de la requête.
  */
 function sanitizeSearchTerm(raw: string): string {
-  return raw.replace(/[,()%*\\]/g, '').trim().slice(0, 80);
+  return raw.replace(/[,()%*\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
 }
+
+function normalizeForMatch(raw: string | null | undefined): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizeClassLabel(raw: string | null | undefined): string {
+  return normalizeForMatch(raw)
+    .replace(/\b6(?:eme|e)\b/g, '6eme')
+    .replace(/\b5(?:eme|e)\b/g, '5eme')
+    .replace(/\b4(?:eme|e)\b/g, '4eme')
+    .replace(/\b3(?:eme|e)\b/g, '3eme')
+    .replace(/\b2(?:nde|nd|de)\b/g, '2nde')
+    .replace(/\b1(?:ere|re|er)\b/g, '1ere')
+    .replace(/\b(?:terminale|term|tle)\b/g, 'tle');
+}
+
+const ELEVE_SELECT_COLS =
+  'id, matricule, nom_complet, nom, prenom, classe, scolarite_totale, montant_deja_paye, telephone_parent, parent_compte_id';
 
 export async function searchEleves(query: string): Promise<{ data: EleveRecord[]; error?: string }> {
   if (!supabase) {
@@ -118,23 +154,140 @@ export async function searchEleves(query: string): Promise<{ data: EleveRecord[]
     return { data: [] };
   }
 
+  const tokens = term.split(' ').filter((t) => t.length >= 2);
+  const orFilters: string[] = [
+    `matricule.ilike.%${term}%`,
+    `nom_complet.ilike.%${term}%`,
+    `nom.ilike.%${term}%`,
+    `prenom.ilike.%${term}%`,
+  ];
+
+  // Ajoute aussi chaque mot séparément afin de retrouver les noms inversés ("Prénom Nom")
+  if (tokens.length > 1) {
+    for (const tk of tokens.slice(0, 4)) {
+      orFilters.push(
+        `nom_complet.ilike.%${tk}%`,
+        `nom.ilike.%${tk}%`,
+        `prenom.ilike.%${tk}%`,
+        `matricule.ilike.%${tk}%`
+      );
+    }
+  }
+
   try {
     const { data, error } = await supabase
       .from('eleves')
-      .select('id, matricule, nom_complet, classe, scolarite_totale, montant_deja_paye, telephone_parent')
-      .or(`matricule.ilike.%${term}%,nom_complet.ilike.%${term}%`)
+      .select(ELEVE_SELECT_COLS)
+      .or(orFilters.join(','))
       .order('nom_complet', { ascending: true })
-      .limit(25);
+      .limit(50);
 
     if (error) {
       return { data: [], error: error.message };
     }
 
-    return { data: (data as EleveRecord[]) || [] };
+    const rows = (data as EleveRecord[]) || [];
+    if (tokens.length <= 1) {
+      return { data: rows.slice(0, 25) };
+    }
+
+    // Quand plusieurs mots sont saisis, privilégie ceux qui contiennent TOUS les mots (sans ordre imposé)
+    const normTokens = tokens.map(normalizeForMatch);
+    const exactAll = rows.filter((el) => {
+      const hay = normalizeForMatch(`${el.matricule} ${el.nom_complet} ${el.nom || ''} ${el.prenom || ''}`);
+      return normTokens.every((tk) => hay.includes(tk));
+    });
+
+    return { data: (exactAll.length > 0 ? exactAll : rows).slice(0, 25) };
   } catch (err) {
     return {
       data: [],
       error: err instanceof Error ? err.message : 'Erreur réseau lors de la recherche.',
+    };
+  }
+}
+
+export async function getEleveByMatricule(
+  matricule: string
+): Promise<{ data: EleveRecord | null; error?: string }> {
+  if (!supabase) {
+    return { data: null, error: 'Supabase non configuré.' };
+  }
+  const clean = matricule.trim();
+  if (!clean) return { data: null };
+  try {
+    const { data, error } = await supabase
+      .from('eleves')
+      .select(ELEVE_SELECT_COLS)
+      .ilike('matricule', clean)
+      .maybeSingle();
+
+    if (error) {
+      return { data: null, error: error.message };
+    }
+    return { data: (data as EleveRecord | null) ?? null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'Erreur lors de la recherche par matricule.',
+    };
+  }
+}
+
+export async function getTarifForClasseFromSupabase(
+  classe: string,
+  anneeScolaire: string = '2027-2028'
+): Promise<{ data: TarifRecord | null; error?: string }> {
+  if (!supabase) {
+    return { data: null, error: 'Supabase non configuré.' };
+  }
+  const target = normalizeClassLabel(classe);
+  if (!target) return { data: null };
+
+  try {
+    const { data, error } = await supabase
+      .from('tarifs_scolarite')
+      .select('id, annee_scolaire, niveau, montant_scolarite, frais_inscription, frais_annexes, total_exigible')
+      .eq('annee_scolaire', anneeScolaire);
+
+    if (error) {
+      return { data: null, error: error.message };
+    }
+
+    let rows = (data as TarifRecord[]) || [];
+    // Si aucun tarif pour l'année demandée, repli sur l'ensemble des tarifs existants
+    if (rows.length === 0) {
+      const fallback = await supabase
+        .from('tarifs_scolarite')
+        .select('id, annee_scolaire, niveau, montant_scolarite, frais_inscription, frais_annexes, total_exigible');
+      if (!fallback.error && fallback.data) {
+        rows = fallback.data as TarifRecord[];
+      }
+    }
+
+    const toTarif = (r: TarifRecord): TarifRecord => ({
+      ...r,
+      montant_scolarite: Number(r.montant_scolarite) || 0,
+      frais_inscription: Number(r.frais_inscription) || 0,
+      frais_annexes: Number(r.frais_annexes) || 0,
+      total_exigible:
+        Number(r.total_exigible) ||
+        (Number(r.montant_scolarite) || 0) +
+          (Number(r.frais_inscription) || 0) +
+          (Number(r.frais_annexes) || 0),
+    });
+
+    const exact = rows.find((r) => normalizeClassLabel(r.niveau) === target);
+    if (exact) return { data: toTarif(exact) };
+
+    const prefix = rows.find((r) => target.startsWith(normalizeClassLabel(r.niveau)));
+    if (prefix) return { data: toTarif(prefix) };
+
+    return { data: null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'Erreur chargement du tarif officiel.',
     };
   }
 }
@@ -144,7 +297,7 @@ export async function getEleveById(id: string): Promise<{ data: EleveRecord | nu
     const client = requireClient();
     const { data, error } = await client
       .from('eleves')
-      .select('id, matricule, nom_complet, classe, scolarite_totale, montant_deja_paye, telephone_parent')
+      .select(ELEVE_SELECT_COLS)
       .eq('id', id)
       .single();
 

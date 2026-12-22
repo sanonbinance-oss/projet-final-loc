@@ -73,6 +73,8 @@ export function normalizePhoneForFedaPay(rawPhone: string): string {
 export function launchFedaPayCheckout(params: {
   eleve: EleveRecord;
   montantSaisi: number;
+  montantExige?: number;
+  tarifOfficielClasse?: number;
   onComplete: (result: { completed: boolean; transaction?: FedaPayTransaction }) => void | Promise<void>;
   onError: (message: string) => void;
 }): void {
@@ -91,16 +93,36 @@ export function launchFedaPayCheckout(params: {
   }
 
   const montant = Math.round(Number(params.montantSaisi));
-  const resteAPayer = Math.max(0, params.eleve.scolarite_totale - params.eleve.montant_deja_paye);
+  const tarifTotal =
+    params.tarifOfficielClasse !== undefined && params.tarifOfficielClasse > 0
+      ? Math.round(params.tarifOfficielClasse)
+      : Math.round(params.eleve.scolarite_totale);
+  const resteAPayer =
+    params.montantExige !== undefined
+      ? Math.max(0, Math.round(params.montantExige))
+      : Math.max(0, tarifTotal - params.eleve.montant_deja_paye);
 
   if (!Number.isFinite(montant) || montant <= 0) {
     params.onError('Veuillez saisir un montant strictement supérieur à 0 FCFA.');
     return;
   }
 
+  if (montant < resteAPayer) {
+    if (params.eleve.montant_deja_paye > 0) {
+      params.onError(
+        `Montant insuffisant : le reste à payer officiel pour la classe de ${params.eleve.classe} est de ${resteAPayer.toLocaleString('fr-FR')} FCFA (tarif annuel : ${tarifTotal.toLocaleString('fr-FR')} FCFA).`
+      );
+    } else {
+      params.onError(
+        `Montant insuffisant : le tarif officiel fixé pour la classe de ${params.eleve.classe} est de ${tarifTotal.toLocaleString('fr-FR')} FCFA.`
+      );
+    }
+    return;
+  }
+
   if (montant > resteAPayer) {
     params.onError(
-      `Le montant saisi (${montant.toLocaleString('fr-FR')} FCFA) dépasse le reste à payer (${resteAPayer.toLocaleString('fr-FR')} FCFA).`
+      `Le montant saisi (${montant.toLocaleString('fr-FR')} FCFA) dépasse le montant exigible pour la classe de ${params.eleve.classe} (${resteAPayer.toLocaleString('fr-FR')} FCFA).`
     );
     return;
   }

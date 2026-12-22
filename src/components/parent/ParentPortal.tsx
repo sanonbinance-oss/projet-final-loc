@@ -33,6 +33,8 @@ import { ParentAuthCard, LinkChildModal } from './ParentAuthCard';
 import { ParentHistoryTab } from './ParentHistoryTab';
 import { ParentAiAssistant } from './ParentAiAssistant';
 import { SupabaseFedapayPortal } from './SupabaseFedapayPortal';
+import { ReturningStudentForm } from './ReturningStudentForm';
+import { normalizeClassLabel } from '../../lib/supabase';
 
 interface ParentPortalProps {
   parentAccount: ParentAccount | null;
@@ -90,6 +92,8 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
   const [pendingVerificationPayment, setPendingVerificationPayment] = useState<Payment | null>(null);
   const [rejectionMessage, setRejectionMessage] = useState<string | null>(null);
   const [paymentFormError, setPaymentFormError] = useState<string>('');
+  const [paiementMode, setPaiementMode] = useState<'payer' | 'ancien_eleve'>('payer');
+  const [preselectedPayQuery, setPreselectedPayQuery] = useState<string | null>(null);
 
   // Restaure un paiement Mobile Money en attente après rechargement mobile et débloque dès validation secrétaire
   useEffect(() => {
@@ -208,6 +212,26 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
     setPaymentFormError('');
 
     const finalMontant = Number(customMontant) || 0;
+    const matchedTarif = tarifs.find(
+      (t) => normalizeClassLabel(t.niveau) === normalizeClassLabel(selectedStudent.classe)
+    );
+    const tarifOfficiel = matchedTarif ? matchedTarif.totalExigible : selectedStudent.scolariteTotale;
+    const resteOfficiel = Math.max(0, tarifOfficiel - selectedStudent.montantPaye);
+
+    if (resteOfficiel > 0 && finalMontant < resteOfficiel) {
+      setPaymentFormError(
+        `Montant insuffisant : le tarif officiel fixé pour la classe de ${selectedStudent.classe} est de ${resteOfficiel.toLocaleString('fr-FR')} FCFA.`
+      );
+      return;
+    }
+
+    if (resteOfficiel > 0 && finalMontant > resteOfficiel) {
+      setPaymentFormError(
+        `Montant supérieur au solde dû (${resteOfficiel.toLocaleString('fr-FR')} FCFA) pour la classe de ${selectedStudent.classe}.`
+      );
+      return;
+    }
+
     if (finalMontant <= 0 && montantDon <= 0) {
       setPaymentFormError('Veuillez spécifier un montant de scolarité ou un don supérieur à 0 FCFA.');
       return;
@@ -459,9 +483,57 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
           <ParentAuthCard onAuthenticated={onParentAuthenticated} />
         )}
 
-        {/* TAB 1: PAIEMENT SCOLARITE (Supabase + FedaPay Checkout.js) */}
+        {/* TAB 1: PAIEMENT SCOLARITE (Supabase + FedaPay Checkout.js) & PARCOURS ANCIEN ÉLÈVE */}
         {activeTab === 'paiement' && (
-          <SupabaseFedapayPortal mode="paiement" />
+          <div className="space-y-5">
+            <div className="max-w-4xl mx-auto bg-white rounded-2xl border border-slate-200 p-1.5 shadow-sm grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPaiementMode('payer')}
+                className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+                  paiementMode === 'payer'
+                    ? 'bg-emerald-700 text-white shadow-sm'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <CreditCard className="w-4 h-4 shrink-0" />
+                <span>Élève inscrit · Payer en ligne</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaiementMode('ancien_eleve')}
+                className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+                  paiementMode === 'ancien_eleve'
+                    ? 'bg-emerald-700 text-white shadow-sm'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <FileCheck className="w-4 h-4 shrink-0" />
+                <span>Ancien Élève · Dépôt du Bulletin</span>
+              </button>
+            </div>
+
+            {paiementMode === 'payer' ? (
+              <SupabaseFedapayPortal
+                mode="paiement"
+                initialStudentQuery={preselectedPayQuery}
+                onInitialStudentConsumed={() => setPreselectedPayQuery(null)}
+              />
+            ) : !parentAccount ? (
+              <ParentAuthCard onAuthenticated={onParentAuthenticated} />
+            ) : (
+              <ReturningStudentForm
+                parentAccount={parentAccount}
+                admissions={scopedAdmissions}
+                tarifs={tarifs}
+                onGoToMessages={() => setActiveTab('messages')}
+                onGoToPayMatricule={(matricule) => {
+                  setPreselectedPayQuery(matricule);
+                  setPaiementMode('payer');
+                }}
+              />
+            )}
+          </div>
         )}
 
 
@@ -487,6 +559,13 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
             onGoToAdmission={() => setActiveTab('inscription')}
             onGoToPaymentWithStudent={(student) => {
               handleSelectStudent(student);
+              setPreselectedPayQuery(student.matricule);
+              setPaiementMode('payer');
+              setActiveTab('paiement');
+            }}
+            onGoToPaymentQuery={(query) => {
+              setPreselectedPayQuery(query);
+              setPaiementMode('payer');
               setActiveTab('paiement');
             }}
             onOpenReceipt={onOpenReceipt}
@@ -508,6 +587,8 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
                 onOpenLinkChild={() => setIsLinkChildModalOpen(true)}
                 onSelectStudentToPay={(student) => {
                   handleSelectStudent(student);
+                  setPreselectedPayQuery(student.matricule);
+                  setPaiementMode('payer');
                   setActiveTab('paiement');
                 }}
                 onGoToAdmission={() => setActiveTab('inscription')}

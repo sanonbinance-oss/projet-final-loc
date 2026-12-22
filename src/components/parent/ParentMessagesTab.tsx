@@ -47,6 +47,8 @@ export interface ParentNotificationMessage {
   matriculeAttribue?: string;
   admission?: AdmissionRequest;
   payment?: Payment;
+  dbMessageId?: string;
+  isDbRead?: boolean;
 }
 
 export function getReadMessageIds(): string[] {
@@ -181,8 +183,35 @@ interface ParentMessagesTabProps {
   readMessageIds: string[];
   onGoToAdmission: () => void;
   onGoToPaymentWithStudent: (student: Student) => void;
+  onGoToPaymentQuery?: (query: string) => void;
   onOpenReceipt: (payment: Payment) => void;
   onSessionInvalid?: () => void;
+}
+
+interface DbMessageRow {
+  id: string;
+  parent_id: string;
+  demande_id?: string | null;
+  paiement_id?: string | null;
+  categorie: string;
+  expediteur: string;
+  sujet: string;
+  contenu: string;
+  motif?: string | null;
+  est_lu: boolean;
+  created_at: string;
+}
+
+function mapDbCategory(cat: string): ParentMessageCategory {
+  if (cat === 'ADMISSION_REFUSEE') return 'ADMISSION_REFUSEE';
+  if (cat === 'PAIEMENT_REJETE' || cat === 'PAIEMENT_REFUSE') return 'PAIEMENT_REFUSE';
+  if (cat === 'PAIEMENT_VALIDE') return 'PAIEMENT_VALIDE';
+  return 'ADMISSION_ACCEPTEE';
+}
+
+function extractMatriculeFromText(text: string): string | undefined {
+  const m = text.match(/EDU-\d{2}-\d{3,6}/i);
+  return m ? m[0].toUpperCase() : undefined;
 }
 
 export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
@@ -193,6 +222,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
   readMessageIds,
   onGoToAdmission,
   onGoToPaymentWithStudent,
+  onGoToPaymentQuery,
   onOpenReceipt,
   onSessionInvalid,
 }) => {
@@ -202,6 +232,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
   const [verifiedOwnerId, setVerifiedOwnerId] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [validationRetryKey, setValidationRetryKey] = useState(0);
+  const [dbMessages, setDbMessages] = useState<DbMessageRow[]>([]);
   const onSessionInvalidRef = useRef(onSessionInvalid);
   onSessionInvalidRef.current = onSessionInvalid;
 
@@ -236,6 +267,23 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
     };
   }, [parentAccount?.id, validationRetryKey]);
 
+  useEffect(() => {
+    if (validationState !== 'authorized' || !verifiedOwnerId) {
+      setDbMessages([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const res = await SupabaseSyncService.fetchParentMessages(verifiedOwnerId);
+      if (!cancelled && res.ok) {
+        setDbMessages(res.messages);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [validationState, verifiedOwnerId, admissions.length, payments.length]);
+
   // Filtrage strict par propriétaire validé par le serveur (aucune fuite inter-utilisateurs)
   const ownedData = useMemo(() => {
     if (validationState !== 'authorized' || !verifiedOwnerId) {
@@ -254,12 +302,93 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
     };
   }, [validationState, verifiedOwnerId, students, admissions, payments]);
 
-  const allMessages = useMemo(
-    () => buildParentMessages(ownedData.admissions, ownedData.payments),
-    [ownedData]
-  );
+  const allMessages = useMemo(() => {
+    const derived = buildParentMessages(ownedData.admissions, ownedData.payments);
+    const admById = new Map(ownedData.admissions.map((a) => [a.id, a]));
+    const payById = new Map(ownedData.payments.map((p) => [p.id, p]));
 
-  const readSet = useMemo(() => new Set(readMessageIds), [readMessageIds]);
+    const coveredDemandeKeys = new Set<string>();
+    const coveredPaiementKeys = new Set<string>();
+
+    const fromDb: ParentNotificationMessage[] = dbMessages.map((row) => {
+      const category = mapDbCategory(row.categorie);
+      const linkedAdm = row.demande_id ? admById.get(row.demande_id) : undefined;
+      const linkedPay = row.paiement_id ? payById.get(row.paiement_id) : undefined;
+      if (row.demande_id) coveredDemandeKeys.add(`${row.demande_id}:${category}`);
+      if (row.paiement_id) coveredPaiementKeys.add(`${row.paiement_id}:${category}`);
+
+      const matricule =
+        linkedAdm?.matriculeAttribue ||
+        extractMatriculeFromText(`${row.sujet} ${row.contenu}`);
+
+      return {
+        id: `DB_${row.id}`,
+        dbMessageId: row.id,
+        isDbRead: Boolean(row.est_lu),
+        category,
+        date: row.created_at,
+        title: row.sujet,
+        childName: linkedAdm
+          ? `${linkedAdm.prenomEnfant} ${linkedAdm.nomEnfant}`
+          : linkedPay?.studentNom || '',
+        parentName: linkedAdm?.nomParent || parentAccount?.nomComplet || '',
+        parentPhone: linkedAdm?.telephoneParent || parentAccount?.telephone || '',
+        classe: linkedAdm?.classeDemandee || linkedPay?.studentClasse || '',
+        referenceId: row.demande_id || linkedPay?.reference || row.id.slice(0, 8),
+        body: row.contenu,
+        motif: row.motif || undefined,
+        documentName: linkedAdm?.bulletinNomFichier,
+        matriculeAttribue: matricule,
+        admission: linkedAdm,
+        payment: linkedPay,
+      };
+    });
+
+    const nonDuplicateDerived = derived.filter((d) => {
+      if (d.admission && coveredDemandeKeys.has(`${d.admission.id}:${d.category}`)) {
+        return false;
+      }
+      if (d.payment && coveredPaiementKeys.has(`${d.payment.id}:${d.category}`)) {
+        return false;
+      }
+      return true;
+    });
+
+    return [...fromDb, ...nonDuplicateDerived].sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+    );
+  }, [dbMessages, ownedData, parentAccount]);
+
+  const readSet = useMemo(() => {
+    const s = new Set(readMessageIds);
+    for (const m of allMessages) {
+      if (m.isDbRead) s.add(m.id);
+    }
+    return s;
+  }, [readMessageIds, allMessages]);
+
+  const markOneRead = (msg: ParentNotificationMessage) => {
+    markMessageAsRead(msg.id);
+    if (msg.dbMessageId && !msg.isDbRead) {
+      setDbMessages((prev) =>
+        prev.map((row) => (row.id === msg.dbMessageId ? { ...row, est_lu: true } : row))
+      );
+      void SupabaseSyncService.markDbMessageRead(msg.dbMessageId);
+    }
+  };
+
+  const markEveryRead = () => {
+    markAllMessagesAsRead(allMessages.map((m) => m.id));
+    const unreadDbIds = allMessages
+      .filter((m) => m.dbMessageId && !m.isDbRead)
+      .map((m) => m.dbMessageId as string);
+    if (unreadDbIds.length > 0) {
+      setDbMessages((prev) => prev.map((row) => ({ ...row, est_lu: true })));
+      unreadDbIds.forEach((id) => {
+        void SupabaseSyncService.markDbMessageRead(id);
+      });
+    }
+  };
 
   const counts = useMemo(() => {
     return {
@@ -302,12 +431,20 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
   }, [allMessages, filter, searchQuery, readSet]);
 
   const handlePayForAccepted = async (msg: ParentNotificationMessage) => {
-    markMessageAsRead(msg.id);
+    markOneRead(msg);
+    const matricule =
+      msg.matriculeAttribue || extractMatriculeFromText(`${msg.title} ${msg.body}`);
+
+    if (onGoToPaymentQuery && (matricule || msg.childName)) {
+      onGoToPaymentQuery(matricule || msg.childName);
+      return;
+    }
+
     const findMatch = (list: Student[]) =>
       list.find(
         (s) =>
-          (msg.matriculeAttribue && s.matricule === msg.matriculeAttribue) ||
-          `${s.prenom} ${s.nom}`.toLowerCase() === msg.childName.toLowerCase()
+          (matricule && s.matricule.toUpperCase() === matricule.toUpperCase()) ||
+          (msg.childName && `${s.prenom} ${s.nom}`.toLowerCase() === msg.childName.toLowerCase())
       );
     let matchingStudent = findMatch(ownedData.students);
     if (!matchingStudent) {
@@ -403,7 +540,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
 
           {counts.unread > 0 && (
             <button
-              onClick={() => markAllMessagesAsRead(allMessages.map((m) => m.id))}
+              onClick={markEveryRead}
               className="w-full sm:w-auto px-3.5 py-2 text-xs font-semibold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 transition-colors flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
             >
               <CheckCheck className="w-4 h-4 text-emerald-700" />
@@ -519,7 +656,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
               <div
                 key={msg.id}
                 onClick={() => {
-                  if (isUnread) markMessageAsRead(msg.id);
+                  if (isUnread) markOneRead(msg);
                 }}
                 className={`rounded-2xl border p-4 sm:p-6 transition-all shadow-sm ${
                   isRefusal
@@ -655,7 +792,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          markMessageAsRead(msg.id);
+                          markOneRead(msg);
                         }}
                         className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
                       >
@@ -674,7 +811,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          markMessageAsRead(msg.id);
+                          markOneRead(msg);
                           onGoToAdmission();
                         }}
                         className="w-full sm:w-auto justify-center px-4 py-2 text-xs font-bold rounded-xl bg-rose-600 hover:bg-rose-700 text-white transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"
@@ -703,7 +840,7 @@ export const ParentMessagesTab: React.FC<ParentMessagesTabProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          markMessageAsRead(msg.id);
+                          markOneRead(msg);
                           onOpenReceipt(msg.payment!);
                         }}
                         className="w-full sm:w-auto justify-center px-4 py-2 text-xs font-bold rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"

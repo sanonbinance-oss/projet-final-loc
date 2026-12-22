@@ -36,24 +36,31 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
   onAdmissionAccepted,
   onGoToCashDesk,
 }) => {
-  const [filterStatus, setFilterStatus] = useState<'all' | 'en_attente' | 'accepte' | 'refuse'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'en_attente' | 'anciens' | 'accepte' | 'refuse'>('all');
   const [search, setSearch] = useState('');
   const [viewDetailsAdmission, setViewDetailsAdmission] = useState<AdmissionRequest | null>(null);
   const [inspectingAdmission, setInspectingAdmission] = useState<AdmissionRequest | null>(null);
   const [motifRefus, setMotifRefus] = useState('');
   const [refusalModalId, setRefusalModalId] = useState<string | null>(null);
   const [acceptedStudent, setAcceptedStudent] = useState<Student | null>(null);
+  const [acceptedMeta, setAcceptedMeta] = useState<{ synced: boolean; messageSent: boolean; error?: string } | null>(null);
+  const [isAcceptingId, setIsAcceptingId] = useState<string | null>(null);
   const [rejectedFeedback, setRejectedFeedback] = useState<{ childName: string; motif: string } | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const isReturningReq = (req: AdmissionRequest) =>
+    req.typeDemande === 'ANCIEN_ELEVE' || req.estNouveauTransfert === false;
+
   const filtered = admissions.filter((req) => {
-    if (filterStatus !== 'all' && req.statut !== filterStatus) return false;
+    if (filterStatus === 'anciens' && !isReturningReq(req)) return false;
+    if (filterStatus !== 'all' && filterStatus !== 'anciens' && req.statut !== filterStatus) return false;
     if (search.trim() === '') return true;
     const q = search.toLowerCase();
     return (
       req.nomEnfant.toLowerCase().includes(q) ||
       req.prenomEnfant.toLowerCase().includes(q) ||
       req.classeDemandee.toLowerCase().includes(q) ||
+      (req.classeAnterieure && req.classeAnterieure.toLowerCase().includes(q)) ||
       req.nomParent.toLowerCase().includes(q) ||
       req.telephoneParent.includes(q) ||
       (req.etablissementOrigine && req.etablissementOrigine.toLowerCase().includes(q))
@@ -61,6 +68,7 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
   });
 
   const pendingCount = admissions.filter((a) => a.statut === 'en_attente').length;
+  const returningCount = admissions.filter(isReturningReq).length;
   const acceptedCount = admissions.filter((a) => a.statut === 'accepte').length;
   const rejectedCount = admissions.filter((a) => a.statut === 'refuse').length;
 
@@ -73,11 +81,18 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
     }
   };
 
-  const handleAccept = (req: AdmissionRequest) => {
-    const student = SchoolStore.acceptAdmission(req.id);
-    if (student) {
-      setAcceptedStudent(student);
-      onAdmissionAccepted(student);
+  const handleAccept = async (req: AdmissionRequest) => {
+    if (isAcceptingId) return;
+    setIsAcceptingId(req.id);
+    try {
+      const res = await SchoolStore.acceptAdmissionAsync(req.id);
+      if (res.student) {
+        setAcceptedStudent(res.student);
+        setAcceptedMeta({ synced: res.synced, messageSent: res.messageSent, error: res.error });
+        onAdmissionAccepted(res.student);
+      }
+    } finally {
+      setIsAcceptingId(null);
     }
   };
 
@@ -146,6 +161,16 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
               )}
             </button>
             <button
+              onClick={() => setFilterStatus('anciens')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${
+                filterStatus === 'anciens'
+                  ? 'bg-white text-indigo-800 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>Anciens Élèves ({returningCount})</span>
+            </button>
+            <button
               onClick={() => setFilterStatus('accepte')}
               className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 filterStatus === 'accepte'
@@ -176,22 +201,30 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
             <div>
               <p className="font-bold text-emerald-950">
-                Élève inscrit avec succès
+                Dossier validé · Aucun encaissement automatique (0 FCFA encaissé)
               </p>
               <p className="text-emerald-800">
-                Matricule : <strong className="font-mono">{acceptedStudent.matricule}</strong> · {acceptedStudent.prenom} {acceptedStudent.nom} ({acceptedStudent.classe})
+                Matricule : <strong className="font-mono">{acceptedStudent.matricule}</strong> · {acceptedStudent.prenom} {acceptedStudent.nom} ({acceptedStudent.classe}) · Scolarité due :{' '}
+                <strong className="font-mono">{acceptedStudent.scolariteTotale.toLocaleString('fr-FR')} FCFA</strong>
+                {acceptedMeta?.messageSent ? ' · Notification envoyée au parent.' : ''}
+                {acceptedMeta && !acceptedMeta.synced && acceptedMeta.error
+                  ? ` · Synchro en attente : ${acceptedMeta.error}`
+                  : ''}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <button
               onClick={() => onGoToCashDesk(acceptedStudent.id)}
-              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white cursor-pointer shadow-sm whitespace-nowrap"
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-white cursor-pointer shadow-sm whitespace-nowrap"
             >
-              Encaisser scolarité & don au guichet
+              Encaisser au guichet (si sur place)
             </button>
             <button
-              onClick={() => setAcceptedStudent(null)}
+              onClick={() => {
+                setAcceptedStudent(null);
+                setAcceptedMeta(null);
+              }}
               className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -272,14 +305,21 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
                       </td>
 
                       <td className="py-3.5 px-4">
-                        <span className="font-bold text-slate-900 text-sm block">
-                          {req.nomEnfant} {req.prenomEnfant}
-                        </span>
-                        <div className="flex items-center gap-2 mt-0.5 text-slate-500">
-                          <span className="font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.2 rounded border border-emerald-100">
-                            {req.classeDemandee}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-bold text-slate-900 text-sm">
+                            {req.nomEnfant} {req.prenomEnfant}
                           </span>
-                          <span>Né(e) {req.dateNaissance}</span>
+                          {isReturningReq(req) && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold uppercase">
+                              Ancien Élève
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5 text-slate-500 flex-wrap">
+                          <span className="font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.2 rounded border border-emerald-100">
+                            {req.classeAnterieure ? `${req.classeAnterieure} → ${req.classeDemandee}` : req.classeDemandee}
+                          </span>
+                          {req.dateNaissance && <span>Né(e) {req.dateNaissance}</span>}
                         </div>
                       </td>
 
@@ -391,12 +431,13 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
                               <span>Examiner</span>
                             </button>
                             <button
-                              onClick={() => handleAccept(req)}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-semibold transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm text-xs"
-                              title="Valider l'inscription, attribuer le matricule et autoriser le parent à payer"
+                              onClick={() => void handleAccept(req)}
+                              disabled={isAcceptingId === req.id}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white font-semibold transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm text-xs"
+                              title="Valider l'inscription, attribuer le matricule et autoriser le parent à payer (0 FCFA encaissé)"
                             >
                               <Check className="w-3.5 h-3.5" />
-                              <span>Valider</span>
+                              <span>{isAcceptingId === req.id ? 'Validation...' : 'Valider'}</span>
                             </button>
                             <button
                               onClick={() => setRefusalModalId(req.id)}
@@ -522,7 +563,7 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
         admission={inspectingAdmission}
         onClose={() => setInspectingAdmission(null)}
         onAccept={(adm) => {
-          handleAccept(adm);
+          void handleAccept(adm);
           setInspectingAdmission(null);
         }}
         onReject={(adm, motif) => {

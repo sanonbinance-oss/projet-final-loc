@@ -108,6 +108,11 @@ export const Mappers = {
       matriculeAttribue: row.matricule_attribue || undefined,
       motifRefus: row.motif_refus || undefined,
       dateTraitement: row.date_traitement || undefined,
+      typeDemande:
+        row.type_demande === 'ANCIEN_ELEVE' || row.est_nouvel_eleve === false
+          ? 'ANCIEN_ELEVE'
+          : 'NOUVEAU',
+      classeAnterieure: row.classe_anterieure || undefined,
       estNouveauTransfert: row.est_nouvel_eleve ?? true,
       etablissementOrigine: row.etablissement_origine || undefined,
       decisionBulletin: row.decision_bulletin || 'PASSAGE',
@@ -147,7 +152,9 @@ export const Mappers = {
       telephone_parent: d.telephoneParent,
       email_parent: d.emailParent || null,
       adresse_domicile: d.adresse || null,
-      est_nouvel_eleve: d.estNouveauTransfert ?? true,
+      type_demande: d.typeDemande || (d.estNouveauTransfert ? 'NOUVEAU' : 'ANCIEN_ELEVE'),
+      classe_anterieure: d.classeAnterieure || null,
+      est_nouvel_eleve: d.typeDemande === 'ANCIEN_ELEVE' ? false : d.estNouveauTransfert ?? true,
       etablissement_origine: d.etablissementOrigine || null,
       decision_bulletin: d.decisionBulletin || 'PASSAGE',
       moyenne_annuelle: d.moyenneAnnuelle !== undefined ? d.moyenneAnnuelle : null,

@@ -975,6 +975,100 @@ export class SupabaseSyncService {
         (activeAuthScope === 'parent' ? currentParentAccount?.id || null : null),
     });
     const { error } = await supabase.from('demandes_admission').upsert(cleaned, { onConflict: 'id' });
+    if (error && /type_demande|classe_anterieure/i.test(error.message)) {
+      const fallback = { ...cleaned };
+      delete fallback.type_demande;
+      delete fallback.classe_anterieure;
+      const retry = await supabase.from('demandes_admission').upsert(fallback, { onConflict: 'id' });
+      return retry.error ? { ok: false, error: retry.error.message } : { ok: true };
+    }
+    return error ? { ok: false, error: error.message } : { ok: true };
+  }
+
+  static async sendParentMessage(payload: {
+    parentId: string;
+    demandeId?: string;
+    paiementId?: string;
+    categorie:
+      | 'ADMISSION_ACCEPTEE'
+      | 'ADMISSION_REFUSEE'
+      | 'PAIEMENT_VALIDE'
+      | 'PAIEMENT_REJETE'
+      | 'INFO'
+      | 'REPONSE_PARENT';
+    sujet: string;
+    contenu: string;
+    motif?: string;
+    expediteur?: 'SECRETARIAT' | 'PARENT';
+  }): Promise<SyncResult> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const isUuid = (val: unknown): boolean =>
+      typeof val === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+
+    if (!isUuid(payload.parentId)) {
+      return { ok: false, error: 'Identifiant parent invalide pour la notification.' };
+    }
+
+    const row: Record<string, unknown> = {
+      parent_id: payload.parentId,
+      categorie: payload.categorie,
+      expediteur: payload.expediteur || 'SECRETARIAT',
+      sujet: payload.sujet.slice(0, 250),
+      contenu: payload.contenu,
+      est_lu: false,
+    };
+    if (payload.demandeId) row.demande_id = payload.demandeId;
+    if (payload.paiementId && isUuid(payload.paiementId)) row.paiement_id = payload.paiementId;
+    if (payload.motif) row.motif = payload.motif;
+
+    const { error } = await supabase.from('messages').insert(row);
+    return error ? { ok: false, error: error.message } : { ok: true };
+  }
+
+  static async fetchParentMessages(parentId: string): Promise<{
+    ok: boolean;
+    messages: Array<{
+      id: string;
+      parent_id: string;
+      demande_id?: string | null;
+      paiement_id?: string | null;
+      categorie: string;
+      expediteur: string;
+      sujet: string;
+      contenu: string;
+      motif?: string | null;
+      est_lu: boolean;
+      created_at: string;
+    }>;
+    error?: string;
+  }> {
+    if (!supabase) return { ok: false, messages: [], error: ensureConfiguredMessage() };
+    try {
+      const { data, error } = await supabase
+        .from('messages')
+        .select('id, parent_id, demande_id, paiement_id, categorie, expediteur, sujet, contenu, motif, est_lu, created_at')
+        .eq('parent_id', parentId)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (error) return { ok: false, messages: [], error: error.message };
+      return { ok: true, messages: data || [] };
+    } catch (err) {
+      return {
+        ok: false,
+        messages: [],
+        error: err instanceof Error ? err.message : 'Erreur chargement des messages.',
+      };
+    }
+  }
+
+  static async markDbMessageRead(messageId: string): Promise<SyncResult> {
+    if (!supabase) return { ok: false, error: ensureConfiguredMessage() };
+    const { error } = await supabase
+      .from('messages')
+      .update({ est_lu: true, date_lecture: new Date().toISOString() })
+      .eq('id', messageId);
     return error ? { ok: false, error: error.message } : { ok: true };
   }
 

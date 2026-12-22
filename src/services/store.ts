@@ -1060,7 +1060,9 @@ export class SchoolStore {
       telephone_parent: req.telephoneParent.slice(0, 50),
       email_parent: req.emailParent ? req.emailParent.slice(0, 150) : undefined,
       adresse_domicile: req.adresse,
-      est_nouvel_eleve: req.estNouveauTransfert,
+      type_demande: req.typeDemande || (req.estNouveauTransfert ? 'NOUVEAU' : 'ANCIEN_ELEVE'),
+      classe_anterieure: req.classeAnterieure || null,
+      est_nouvel_eleve: req.typeDemande === 'ANCIEN_ELEVE' ? false : req.estNouveauTransfert,
       etablissement_origine: req.etablissementOrigine ? req.etablissementOrigine.slice(0, 250) : undefined,
       decision_bulletin: req.decisionBulletin,
       moyenne_annuelle: safeAvg,
@@ -1388,50 +1390,133 @@ export class SchoolStore {
     return newReq;
   }
 
-  static acceptAdmission(requestId: string, customScolarite?: number): Student | null {
+  private static generateUniqueMatricule(students: Student[]): string {
+    let maxNum = 0;
+    for (const s of students) {
+      const m = String(s.matricule || '').match(/(\d+)$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    const next = Math.max(maxNum + 1, students.length + 1);
+    let candidate = `EDU-27-${next.toString().padStart(4, '0')}`;
+    const existing = new Set(students.map((s) => s.matricule.toUpperCase()));
+    let offset = 1;
+    while (existing.has(candidate.toUpperCase())) {
+      candidate = `EDU-27-${(next + offset).toString().padStart(4, '0')}`;
+      offset += 1;
+    }
+    return candidate;
+  }
+
+  private static prepareAcceptAdmissionLocally(
+    requestId: string,
+    customScolarite?: number
+  ): {
+    req: AdmissionRequest;
+    student: Student;
+    stuPayload: Record<string, unknown>;
+    admPayload: Record<string, unknown>;
+    isReturning: boolean;
+  } | null {
     const admissions = this.getAdmissions();
     const req = admissions.find((a) => a.id === requestId);
     if (!req) return null;
 
-    const tarif = this.getTarifForClass(req.classeDemandee, req.anneeScolaire || CURRENT_SCHOOL_YEAR);
+    const anneeScolaire = req.anneeScolaire || CURRENT_SCHOOL_YEAR;
+    const tarif = this.getTarifForClass(req.classeDemandee, anneeScolaire);
     const scolariteTotale =
       customScolarite !== undefined ? customScolarite : tarif ? tarif.totalExigible : 200000;
 
-    // Create student record locally (without firing parallel FK-racing demand update yet)
     const students = this.getStudents();
-    const count = students.length + 1;
-    const matricule = `EDU-27-${count.toString().padStart(4, '0')}`;
-    const anneeScolaire = req.anneeScolaire || CURRENT_SCHOOL_YEAR;
+    const isReturning = req.typeDemande === 'ANCIEN_ELEVE' || req.estNouveauTransfert === false;
+    const normChildName = `${req.nomEnfant} ${req.prenomEnfant}`.replace(/\s+/g, ' ').trim().toLowerCase();
+    const normChildNameRev = `${req.prenomEnfant} ${req.nomEnfant}`.replace(/\s+/g, ' ').trim().toLowerCase();
 
-    const student: Student = {
-      id: 'STU_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-      matricule,
-      nom: req.nomEnfant.toUpperCase(),
-      prenom: req.prenomEnfant,
-      dateNaissance: req.dateNaissance,
-      classe: req.classeDemandee,
-      anneeScolaire,
-      scolariteTotale,
-      montantPaye: 0,
-      montantDonTotal: req.montantDon || 0,
-      parentCompteId: req.parentCompteId,
-      nomParent: req.nomParent,
-      telephoneParent: req.telephoneParent,
-      emailParent: req.emailParent,
-      adresse: req.adresse,
-      dateInscription: new Date().toISOString().split('T')[0],
-      statut: 'inscrit',
-      statutReinscription: 'REINSCRIT',
-      etablissementOrigine: req.etablissementOrigine,
-      decisionBulletin: req.decisionBulletin,
-      moyenneAnnuelle: req.moyenneAnnuelle,
-      motifVenue: req.motifVenue,
-      descriptionVenue: req.descriptionVenue,
-      bulletinNomFichier: req.bulletinNomFichier,
-      extraitNaissanceNomFichier: req.extraitNaissanceNomFichier,
-    };
+    // Pour un ancien élève, réutilise le dossier existant s'il est trouvé
+    let existingIdx = -1;
+    if (isReturning) {
+      existingIdx = students.findIndex((s) => {
+        if (req.matriculeAttribue && s.matricule.toUpperCase() === req.matriculeAttribue.toUpperCase()) {
+          return true;
+        }
+        const sName = `${s.nom} ${s.prenom}`.replace(/\s+/g, ' ').trim().toLowerCase();
+        const sameName = sName === normChildName || sName === normChildNameRev;
+        const sameOwner =
+          (req.parentCompteId && s.parentCompteId === req.parentCompteId) ||
+          (req.telephoneParent &&
+            s.telephoneParent.replace(/\D/g, '').slice(-8) ===
+              req.telephoneParent.replace(/\D/g, '').slice(-8));
+        return sameName && sameOwner;
+      });
+    }
 
-    students.unshift(student);
+    let student: Student;
+    if (existingIdx !== -1) {
+      const current = students[existingIdx];
+      student = {
+        ...current,
+        classe: req.classeDemandee,
+        classePrecedente: req.classeAnterieure || current.classe,
+        anneeOrigine: current.anneeScolaire || '2026-2027',
+        anneeScolaire,
+        scolariteTotale,
+        // ZÉRO encaissement automatique : le parent doit régler après validation
+        montantPaye: 0,
+        montantDonTotal: 0,
+        parentCompteId: req.parentCompteId || current.parentCompteId,
+        nomParent: req.nomParent || current.nomParent,
+        telephoneParent: req.telephoneParent || current.telephoneParent,
+        emailParent: req.emailParent || current.emailParent,
+        statut: 'inscrit',
+        statutReinscription: 'REINSCRIT',
+        statutFinAnnee: req.decisionBulletin === 'REDOUBLEMENT' ? 'REDOUBLANT' : 'PASSANT',
+        decisionBulletin: req.decisionBulletin,
+        moyenneAnnuelle: req.moyenneAnnuelle,
+        bulletinNomFichier: req.bulletinNomFichier || current.bulletinNomFichier,
+        dateInscription: new Date().toISOString().split('T')[0],
+      };
+      students[existingIdx] = student;
+    } else {
+      const matricule = req.matriculeAttribue || this.generateUniqueMatricule(students);
+      student = {
+        id: 'STU_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+        matricule,
+        nom: req.nomEnfant.toUpperCase().trim(),
+        prenom: req.prenomEnfant.trim(),
+        dateNaissance: req.dateNaissance,
+        classe: req.classeDemandee,
+        classePrecedente: req.classeAnterieure,
+        anneeScolaire,
+        scolariteTotale,
+        // ZÉRO encaissement automatique (scolarité = 0 et don = 0 tant que non payé en ligne)
+        montantPaye: 0,
+        montantDonTotal: 0,
+        parentCompteId: req.parentCompteId,
+        nomParent: req.nomParent,
+        telephoneParent: req.telephoneParent,
+        emailParent: req.emailParent,
+        adresse: req.adresse,
+        dateInscription: new Date().toISOString().split('T')[0],
+        statut: 'inscrit',
+        statutReinscription: 'REINSCRIT',
+        statutFinAnnee: isReturning
+          ? req.decisionBulletin === 'REDOUBLEMENT'
+            ? 'REDOUBLANT'
+            : 'PASSANT'
+          : undefined,
+        etablissementOrigine: req.etablissementOrigine,
+        decisionBulletin: req.decisionBulletin,
+        moyenneAnnuelle: req.moyenneAnnuelle,
+        motifVenue: req.motifVenue,
+        descriptionVenue: req.descriptionVenue,
+        bulletinNomFichier: req.bulletinNomFichier,
+        extraitNaissanceNomFichier: req.extraitNaissanceNomFichier,
+      };
+      students.unshift(student);
+    }
+
     this.saveStudents(students);
 
     req.statut = 'accepte';
@@ -1440,48 +1525,106 @@ export class SchoolStore {
     this.saveAdmissions(admissions);
 
     const stuPayload = this.buildStudentPayload(student);
-    const inscPayload = {
-      eleve_id: student.id,
-      eleve_matricule: student.matricule,
-      annee_scolaire: student.anneeScolaire,
-      classe: student.classe,
-      scolarite_totale: student.scolariteTotale,
-      montant_paye: student.montantPaye,
-      statut_reinscription: 'REINSCRIT',
-    };
     const admPayload = this.buildAdmissionPayload(req);
 
     this.enqueueOutbox('ELEVE', student.id, stuPayload);
-    this.enqueueOutbox('INSCRIPTION', student.id, inscPayload);
     this.enqueueOutbox('DEMANDE', req.id, admPayload);
 
-    // CRITICAL: Sequential await so `eleves(matricule)` exists in Postgres BEFORE `demandes_admission(matricule_attribue)` references it!
-    void (async () => {
-      const stuRes = await SupabaseSyncService.syncEleveToSupabase(stuPayload);
-      if (stuRes.ok) {
-        this.removeOutbox('ELEVE', student.id);
-        const inscRes = await SupabaseSyncService.syncInscriptionAnnuelleToSupabase(inscPayload);
-        if (inscRes.ok) this.removeOutbox('INSCRIPTION', student.id);
-      } else {
-        this.enqueueOutbox('ELEVE', student.id, stuPayload, stuRes.error);
-      }
-
-      const admRes = await SupabaseSyncService.syncDemandeAdmissionToSupabase(admPayload);
-      if (admRes.ok) {
-        this.removeOutbox('DEMANDE', req.id);
-      } else {
-        this.enqueueOutbox('DEMANDE', req.id, admPayload, admRes.error);
-      }
-    })();
-
     this.addAuditLog({
-      typeAction: 'VALIDATION_ADMISSION',
+      typeAction: isReturning ? 'REINSCRIPTION_EFFECTUEE' : 'VALIDATION_ADMISSION',
       auteur: this.getActiveStaffAuthor(),
-      description: `Validation du dossier d'admission de ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee}). Matricule attribué : ${student.matricule}`,
-      details: { requestId: req.id, matricule: student.matricule, classe: req.classeDemandee, scolariteTotale },
+      description: isReturning
+        ? `Validation du bulletin Ancien Élève de ${req.prenomEnfant} ${req.nomEnfant} (${req.classeAnterieure || 'Ancienne classe'} → ${req.classeDemandee}). Matricule : ${student.matricule}. En attente de paiement parent (0 FCFA encaissé).`
+        : `Validation du dossier d'admission de ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee}). Matricule attribué : ${student.matricule}. En attente de paiement parent (0 FCFA encaissé).`,
+      details: {
+        requestId: req.id,
+        matricule: student.matricule,
+        classe: req.classeDemandee,
+        scolariteTotale,
+        montantDejaPaye: 0,
+        typeDemande: isReturning ? 'ANCIEN_ELEVE' : 'NOUVEAU',
+      },
       niveauGravite: 'INFO',
     });
 
+    return { req, student, stuPayload, admPayload, isReturning };
+  }
+
+  static async acceptAdmissionAsync(
+    requestId: string,
+    customScolarite?: number
+  ): Promise<{ student: Student | null; synced: boolean; messageSent: boolean; error?: string }> {
+    const prep = this.prepareAcceptAdmissionLocally(requestId, customScolarite);
+    if (!prep) return { student: null, synced: false, messageSent: false, error: 'Demande introuvable.' };
+
+    const { req, student, stuPayload, admPayload, isReturning } = prep;
+
+    // 1. Synchronise d'abord l'élève dans public.eleves (montant_deja_paye = 0)
+    const stuRes = await SupabaseSyncService.syncEleveToSupabase(stuPayload);
+    if (stuRes.ok) {
+      this.removeOutbox('ELEVE', student.id);
+    } else {
+      this.enqueueOutbox('ELEVE', student.id, stuPayload, stuRes.error);
+    }
+
+    // 2. Met à jour la demande dans public.demandes_admission
+    const admRes = await SupabaseSyncService.syncDemandeAdmissionToSupabase(admPayload);
+    if (admRes.ok) {
+      this.removeOutbox('DEMANDE', req.id);
+    } else {
+      this.enqueueOutbox('DEMANDE', req.id, admPayload, admRes.error);
+    }
+
+    // 3. Envoie automatiquement la notification officielle dans public.messages
+    let messageSent = false;
+    if (req.parentCompteId) {
+      const sujet = isReturning
+        ? `Bulletin validé — ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee})`
+        : `Admission validée — ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee})`;
+      const contenu = isReturning
+        ? `Bonjour ${req.nomParent}, votre bulletin de l'année écoulée pour ${req.prenomEnfant} ${req.nomEnfant} a été vérifié et validé par le Secrétariat. Classe attribuée : ${req.classeDemandee}. Matricule : ${student.matricule}. Scolarité officielle à régler : ${student.scolariteTotale.toLocaleString('fr-FR')} FCFA. Rendez-vous dans l'onglet Paiement Scolarité pour effectuer votre règlement en ligne.`
+        : `Félicitations ${req.nomParent} ! La demande d'admission de ${req.prenomEnfant} ${req.nomEnfant} pour la classe de ${req.classeDemandee} a été validée par le Secrétariat. Matricule attribué : ${student.matricule}. Scolarité officielle à régler : ${student.scolariteTotale.toLocaleString('fr-FR')} FCFA. Vous pouvez dès maintenant payer la scolarité en ligne depuis votre espace.`;
+      const msgRes = await SupabaseSyncService.sendParentMessage({
+        parentId: req.parentCompteId,
+        demandeId: req.id,
+        categorie: 'ADMISSION_ACCEPTEE',
+        expediteur: 'SECRETARIAT',
+        sujet,
+        contenu,
+      });
+      messageSent = msgRes.ok;
+    }
+
+    return {
+      student,
+      synced: stuRes.ok && admRes.ok,
+      messageSent,
+      error: !stuRes.ok ? stuRes.error : !admRes.ok ? admRes.error : undefined,
+    };
+  }
+
+  static acceptAdmission(requestId: string, customScolarite?: number): Student | null {
+    const prep = this.prepareAcceptAdmissionLocally(requestId, customScolarite);
+    if (!prep) return null;
+    const { req, student, stuPayload, admPayload, isReturning } = prep;
+    void (async () => {
+      const stuRes = await SupabaseSyncService.syncEleveToSupabase(stuPayload);
+      if (stuRes.ok) this.removeOutbox('ELEVE', student.id);
+      const admRes = await SupabaseSyncService.syncDemandeAdmissionToSupabase(admPayload);
+      if (admRes.ok) this.removeOutbox('DEMANDE', req.id);
+      if (req.parentCompteId) {
+        await SupabaseSyncService.sendParentMessage({
+          parentId: req.parentCompteId,
+          demandeId: req.id,
+          categorie: 'ADMISSION_ACCEPTEE',
+          expediteur: 'SECRETARIAT',
+          sujet: isReturning
+            ? `Bulletin validé — ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee})`
+            : `Admission validée — ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee})`,
+          contenu: `Bonjour ${req.nomParent}, le dossier de ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee}) a été validé. Matricule : ${student.matricule}. Scolarité officielle à régler : ${student.scolariteTotale.toLocaleString('fr-FR')} FCFA. Rendez-vous dans l'onglet Paiement Scolarité pour effectuer votre règlement en ligne.`,
+        });
+      }
+    })();
     return student;
   }
 
@@ -1507,6 +1650,18 @@ export class SchoolStore {
           this.enqueueOutbox('DEMANDE', req.id, admPayload, res.error);
         }
       });
+
+      if (req.parentCompteId) {
+        void SupabaseSyncService.sendParentMessage({
+          parentId: req.parentCompteId,
+          demandeId: req.id,
+          categorie: 'ADMISSION_REFUSEE',
+          expediteur: 'SECRETARIAT',
+          sujet: `Dossier non retenu — ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee})`,
+          contenu: `Bonjour ${req.nomParent}, le dossier de ${req.prenomEnfant} ${req.nomEnfant} (${req.classeDemandee}) n'a pas pu être validé pour le motif indiqué ci-dessous.`,
+          motif: cleanMotif,
+        });
+      }
 
       this.addAuditLog({
         typeAction: 'REFUS_ADMISSION',

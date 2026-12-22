@@ -154,6 +154,8 @@ export interface AdmissionRequest {
   dateTraitement?: string;
 
   // Pièces justificatives : Bulletin du 3ème trimestre & Extrait de naissance
+  typeDemande?: 'NOUVEAU' | 'ANCIEN_ELEVE';
+  classeAnterieure?: string;
   estNouveauTransfert: boolean;
   etablissementOrigine?: string;
   decisionBulletin: AcademicDecision;
