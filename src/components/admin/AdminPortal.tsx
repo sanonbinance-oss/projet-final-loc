@@ -14,7 +14,8 @@ import {
   Bot,
   BarChart3,
   ClipboardList,
-  Database
+  Database,
+  FileSpreadsheet
 } from 'lucide-react';
 import { AdminTab, AdmissionRequest, Payment, StaffSession, Student } from '../../types';
 import { DEFAULT_SCHOOL_INFO, CURRENT_SCHOOL_YEAR } from '../../services/store';
@@ -33,6 +34,7 @@ import { AuditTab } from './AuditTab';
 import { StaffManagementTab } from './StaffManagementTab';
 import { AiInstructionsTab } from './AiInstructionsTab';
 import { SupabaseAdminTab } from './SupabaseAdminTab';
+import { BulkImportTab } from './BulkImportTab';
 
 interface AdminPortalProps {
   students: Student[];
@@ -203,6 +205,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           {!isCashierOnly && (
             <button
+              onClick={() => setActiveTab('import_listes')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'import_listes'
+                  ? 'bg-emerald-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              }`}
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Import Listes Classes (Excel / CSV)</span>
+            </button>
+          )}
+
+          {!isCashierOnly && (
+            <button
               onClick={() => setActiveTab('tarifs')}
               className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                 activeTab === 'tarifs'
@@ -362,6 +378,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           <ClassListsTab
             students={students}
             staffSession={resolvedStaffSession}
+          />
+        )}
+
+        {activeTab === 'import_listes' && !isCashierOnly && (
+          <BulkImportTab
+            existingStudents={students}
+            staffSession={resolvedStaffSession}
+            onImportSuccess={onRefreshData}
           />
         )}
 

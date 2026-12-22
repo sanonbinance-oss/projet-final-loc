@@ -1060,6 +1060,7 @@ export class SchoolStore {
       telephone_parent: req.telephoneParent.slice(0, 50),
       email_parent: req.emailParent ? req.emailParent.slice(0, 150) : undefined,
       adresse_domicile: req.adresse,
+      eleve_id: req.eleveId || null,
       type_demande: req.typeDemande || (req.estNouveauTransfert ? 'NOUVEAU' : 'ANCIEN_ELEVE'),
       classe_anterieure: req.classeAnterieure || null,
       est_nouvel_eleve: req.typeDemande === 'ANCIEN_ELEVE' ? false : req.estNouveauTransfert,
@@ -1434,10 +1435,13 @@ export class SchoolStore {
     const normChildName = `${req.nomEnfant} ${req.prenomEnfant}`.replace(/\s+/g, ' ').trim().toLowerCase();
     const normChildNameRev = `${req.prenomEnfant} ${req.nomEnfant}`.replace(/\s+/g, ' ').trim().toLowerCase();
 
-    // Pour un ancien élève, réutilise le dossier existant s'il est trouvé
+    // Pour un ancien élève, réutilise le dossier existant (eleveId en priorité, puis matricule, puis nom+parent)
     let existingIdx = -1;
     if (isReturning) {
       existingIdx = students.findIndex((s) => {
+        if (req.eleveId && s.id === req.eleveId) {
+          return true;
+        }
         if (req.matriculeAttribue && s.matricule.toUpperCase() === req.matriculeAttribue.toUpperCase()) {
           return true;
         }
@@ -1559,7 +1563,15 @@ export class SchoolStore {
 
     const { req, student, stuPayload, admPayload, isReturning } = prep;
 
-    // 1. Synchronise d'abord l'élève dans public.eleves (montant_deja_paye = 0)
+    // 1. Synchronise d'abord l'élève dans public.eleves (montant_deja_paye = 0, statut_reinscription = 'REINSCRIT')
+    // Conserve l'ID UUID Supabase existant si la demande référence un élève déjà importé
+    if (req.eleveId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.eleveId)) {
+      stuPayload.id = req.eleveId;
+    }
+    if (isReturning) {
+      stuPayload.statut_reinscription = 'REINSCRIT';
+      stuPayload.montant_deja_paye = 0;
+    }
     const stuRes = await SupabaseSyncService.syncEleveToSupabase(stuPayload);
     if (stuRes.ok) {
       this.removeOutbox('ELEVE', student.id);

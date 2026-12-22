@@ -975,10 +975,11 @@ export class SupabaseSyncService {
         (activeAuthScope === 'parent' ? currentParentAccount?.id || null : null),
     });
     const { error } = await supabase.from('demandes_admission').upsert(cleaned, { onConflict: 'id' });
-    if (error && /type_demande|classe_anterieure/i.test(error.message)) {
+    if (error && /type_demande|classe_anterieure|eleve_id/i.test(error.message)) {
       const fallback = { ...cleaned };
-      delete fallback.type_demande;
-      delete fallback.classe_anterieure;
+      if (/type_demande/i.test(error.message)) delete fallback.type_demande;
+      if (/classe_anterieure/i.test(error.message)) delete fallback.classe_anterieure;
+      if (/eleve_id/i.test(error.message)) delete fallback.eleve_id;
       const retry = await supabase.from('demandes_admission').upsert(fallback, { onConflict: 'id' });
       return retry.error ? { ok: false, error: retry.error.message } : { ok: true };
     }

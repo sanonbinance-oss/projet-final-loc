@@ -516,6 +516,8 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
             {paiementMode === 'payer' ? (
               <SupabaseFedapayPortal
                 mode="paiement"
+                parentAccount={parentAccount}
+                onParentAuthenticated={onParentAuthenticated}
                 initialStudentQuery={preselectedPayQuery}
                 onInitialStudentConsumed={() => setPreselectedPayQuery(null)}
               />

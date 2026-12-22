@@ -201,10 +201,10 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
             <div>
               <p className="font-bold text-emerald-950">
-                Dossier validé · Aucun encaissement automatique (0 FCFA encaissé)
+                Bulletin / dossier validé · Paiement parent débloqué (0 FCFA encaissé)
               </p>
               <p className="text-emerald-800">
-                Matricule : <strong className="font-mono">{acceptedStudent.matricule}</strong> · {acceptedStudent.prenom} {acceptedStudent.nom} ({acceptedStudent.classe}) · Scolarité due :{' '}
+                Matricule : <strong className="font-mono">{acceptedStudent.matricule}</strong> · {acceptedStudent.prenom} {acceptedStudent.nom} ({acceptedStudent.classe}) · Statut : <strong className="uppercase">{acceptedStudent.statutReinscription || 'REINSCRIT'}</strong> · Scolarité due :{' '}
                 <strong className="font-mono">{acceptedStudent.scolariteTotale.toLocaleString('fr-FR')} FCFA</strong>
                 {acceptedMeta?.messageSent ? ' · Notification envoyée au parent.' : ''}
                 {acceptedMeta && !acceptedMeta.synced && acceptedMeta.error
@@ -319,6 +319,11 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
                           <span className="font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.2 rounded border border-emerald-100">
                             {req.classeAnterieure ? `${req.classeAnterieure} → ${req.classeDemandee}` : req.classeDemandee}
                           </span>
+                          {req.matriculeAttribue && (
+                            <span className="font-mono text-[10px] font-bold text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded">
+                              {req.matriculeAttribue}
+                            </span>
+                          )}
                           {req.dateNaissance && <span>Né(e) {req.dateNaissance}</span>}
                         </div>
                       </td>
@@ -433,11 +438,21 @@ export const AdmissionsTab: React.FC<AdmissionsTabProps> = ({
                             <button
                               onClick={() => void handleAccept(req)}
                               disabled={isAcceptingId === req.id}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white font-semibold transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm text-xs"
-                              title="Valider l'inscription, attribuer le matricule et autoriser le parent à payer (0 FCFA encaissé)"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white font-semibold transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm text-xs whitespace-nowrap"
+                              title={
+                                isReturningReq(req)
+                                  ? "Valider le bulletin, passer l'élève en REINSCRIT et débloquer le paiement parent (0 FCFA encaissé)"
+                                  : "Valider l'inscription, attribuer le matricule et autoriser le parent à payer (0 FCFA encaissé)"
+                              }
                             >
                               <Check className="w-3.5 h-3.5" />
-                              <span>{isAcceptingId === req.id ? 'Validation...' : 'Valider'}</span>
+                              <span>
+                                {isAcceptingId === req.id
+                                  ? 'Validation...'
+                                  : isReturningReq(req)
+                                  ? 'Valider le bulletin'
+                                  : 'Valider'}
+                              </span>
                             </button>
                             <button
                               onClick={() => setRefusalModalId(req.id)}

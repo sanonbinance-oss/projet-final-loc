@@ -9,6 +9,7 @@ export type AdminTab =
   | 'inscrire'
   | 'eleves'
   | 'listes'
+  | 'import_listes'
   | 'demandes'
   | 'transactions'
   | 'tarifs'
@@ -154,6 +155,7 @@ export interface AdmissionRequest {
   dateTraitement?: string;
 
   // Pièces justificatives : Bulletin du 3ème trimestre & Extrait de naissance
+  eleveId?: string;
   typeDemande?: 'NOUVEAU' | 'ANCIEN_ELEVE';
   classeAnterieure?: string;
   estNouveauTransfert: boolean;

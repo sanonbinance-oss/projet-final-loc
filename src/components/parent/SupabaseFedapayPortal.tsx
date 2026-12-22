@@ -27,9 +27,13 @@ import {
 } from '../../lib/supabase';
 import { isFedapayConfigured, launchFedaPayCheckout } from '../../lib/fedapay';
 import { FedapayReceiptModal } from '../FedapayReceiptModal';
+import { ParentAccount } from '../../types';
+import { PendingReenrollmentBulletinCard } from './PendingReenrollmentBulletinCard';
 
 interface SupabaseFedapayPortalProps {
   mode?: 'paiement' | 'historique';
+  parentAccount?: ParentAccount | null;
+  onParentAuthenticated?: (parent: ParentAccount) => void;
   initialStudentQuery?: string | null;
   onInitialStudentConsumed?: () => void;
 }
@@ -40,6 +44,8 @@ function formatFcfa(value: number): string {
 
 export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
   mode = 'paiement',
+  parentAccount,
+  onParentAuthenticated,
   initialStudentQuery,
   onInitialStudentConsumed,
 }) => {
@@ -224,7 +230,11 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
       montantValidationError = `Montant invalide : le montant saisi (${formatFcfa(montantSaisiNum)}) dépasse le montant exigible pour la classe de ${selectedEleve.classe} (${formatFcfa(resteAPayer)}).`;
     }
   }
+  const isAwaitingReenrollment =
+    selectedEleve?.statut_reinscription === 'EN_ATTENTE_REINSCRIPTION';
+
   const isPaymentBlocked =
+    isAwaitingReenrollment ||
     isSavingPayment ||
     isLoadingTarif ||
     !isFedapayConfigured ||
@@ -238,6 +248,13 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
 
     if (!selectedEleve) {
       setPaymentError('Veuillez d’abord rechercher et sélectionner un élève.');
+      return;
+    }
+
+    if (selectedEleve.statut_reinscription === 'EN_ATTENTE_REINSCRIPTION') {
+      setPaymentError(
+        "Réinscription annuelle : veuillez téléverser la photo de votre bulletin de fin d'année pour validation par le secrétariat avant de procéder au paiement."
+      );
       return;
     }
 
@@ -438,7 +455,12 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
                       {eleve.matricule} · {eleve.classe}
                     </p>
                   </div>
-                  <div className="sm:text-right">
+                  <div className="sm:text-right flex flex-col sm:items-end gap-1">
+                    {eleve.statut_reinscription === 'EN_ATTENTE_REINSCRIPTION' && (
+                      <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold uppercase">
+                        Bulletin requis
+                      </span>
+                    )}
                     <span
                       className={`inline-block px-2.5 py-1 rounded-lg text-xs font-mono font-bold ${
                         reste === 0
@@ -582,7 +604,15 @@ export const SupabaseFedapayPortal: React.FC<SupabaseFedapayPortalProps> = ({
                 </div>
               )}
 
-              {resteAPayer === 0 ? (
+              {isAwaitingReenrollment ? (
+                <PendingReenrollmentBulletinCard
+                  eleve={selectedEleve}
+                  tarifOfficielClasse={tarifOfficielClasse}
+                  parentAccount={parentAccount}
+                  onParentAuthenticated={onParentAuthenticated}
+                  onRefreshStatus={() => void refreshSelectedEleve(selectedEleve.id)}
+                />
+              ) : resteAPayer === 0 ? (
                 <div className="py-8 text-center space-y-3">
                   <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
                     <CheckCircle2 className="w-6 h-6" />

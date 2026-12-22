@@ -7,6 +7,12 @@ export interface EleveRecord {
   nom?: string | null;
   prenom?: string | null;
   classe: string;
+  annee_scolaire?: string | null;
+  classe_precedente?: string | null;
+  statut_fin_annee?: 'PASSANT' | 'REDOUBLANT' | null;
+  statut_reinscription?: 'EN_ATTENTE_REINSCRIPTION' | 'REINSCRIT' | null;
+  moyenne_annuelle?: number | null;
+  nom_parent?: string | null;
   scolarite_totale: number;
   montant_deja_paye: number;
   telephone_parent: string;
@@ -139,7 +145,7 @@ export function normalizeClassLabel(raw: string | null | undefined): string {
 }
 
 const ELEVE_SELECT_COLS =
-  'id, matricule, nom_complet, nom, prenom, classe, scolarite_totale, montant_deja_paye, telephone_parent, parent_compte_id';
+  'id, matricule, nom_complet, nom, prenom, classe, annee_scolaire, classe_precedente, statut_fin_annee, statut_reinscription, moyenne_annuelle, nom_parent, scolarite_totale, montant_deja_paye, telephone_parent, parent_compte_id';
 
 export async function searchEleves(query: string): Promise<{ data: EleveRecord[]; error?: string }> {
   if (!supabase) {
@@ -288,6 +294,167 @@ export async function getTarifForClasseFromSupabase(
     return {
       data: null,
       error: err instanceof Error ? err.message : 'Erreur chargement du tarif officiel.',
+    };
+  }
+}
+
+export async function listAllTarifsFromSupabase(
+  anneeScolaire?: string
+): Promise<{ data: TarifRecord[]; error?: string }> {
+  if (!supabase) {
+    return { data: [], error: 'Supabase non configuré.' };
+  }
+  try {
+    let query = supabase
+      .from('tarifs_scolarite')
+      .select('id, annee_scolaire, niveau, montant_scolarite, frais_inscription, frais_annexes, total_exigible')
+      .order('niveau', { ascending: true });
+    if (anneeScolaire) {
+      query = query.eq('annee_scolaire', anneeScolaire);
+    }
+    const { data, error } = await query;
+    if (error) {
+      return { data: [], error: error.message };
+    }
+    let rows = (data as TarifRecord[]) || [];
+    if (rows.length === 0 && anneeScolaire) {
+      const fallback = await supabase
+        .from('tarifs_scolarite')
+        .select('id, annee_scolaire, niveau, montant_scolarite, frais_inscription, frais_annexes, total_exigible')
+        .order('niveau', { ascending: true });
+      if (!fallback.error && fallback.data) {
+        rows = fallback.data as TarifRecord[];
+      }
+    }
+    return {
+      data: rows.map((r) => ({
+        ...r,
+        montant_scolarite: Number(r.montant_scolarite) || 0,
+        frais_inscription: Number(r.frais_inscription) || 0,
+        frais_annexes: Number(r.frais_annexes) || 0,
+        total_exigible:
+          Number(r.total_exigible) ||
+          (Number(r.montant_scolarite) || 0) +
+            (Number(r.frais_inscription) || 0) +
+            (Number(r.frais_annexes) || 0),
+      })),
+    };
+  } catch (err) {
+    return {
+      data: [],
+      error: err instanceof Error ? err.message : 'Erreur chargement de la grille tarifaire.',
+    };
+  }
+}
+
+export interface ReinscriptionImportRow {
+  matricule: string;
+  nom: string;
+  prenom: string;
+  classe: string;
+  classe_precedente?: string | null;
+  statut_fin_annee: 'PASSANT' | 'REDOUBLANT';
+  moyenne_annuelle?: number | null;
+  telephone_parent: string;
+  nom_parent?: string | null;
+  annee_scolaire: string;
+  scolarite_totale: number;
+}
+
+export async function importReinscriptionElevesToSupabase(
+  rows: ReinscriptionImportRow[]
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  if (!supabase) {
+    return { ok: false, count: 0, error: 'Supabase non configuré.' };
+  }
+  if (rows.length === 0) {
+    return { ok: false, count: 0, error: 'Aucune ligne valide à enregistrer.' };
+  }
+
+  try {
+    const nowIso = new Date().toISOString();
+    const today = nowIso.split('T')[0];
+    const payload = rows.map((r) => ({
+      matricule: r.matricule.trim().toUpperCase(),
+      nom: r.nom.trim().toUpperCase(),
+      prenom: r.prenom.trim(),
+      nom_complet: `${r.nom.trim().toUpperCase()} ${r.prenom.trim()}`.trim(),
+      classe: r.classe.trim(),
+      classe_precedente: r.classe_precedente?.trim() || null,
+      statut_fin_annee: r.statut_fin_annee,
+      statut_reinscription: 'EN_ATTENTE_REINSCRIPTION',
+      decision_bulletin: r.statut_fin_annee === 'REDOUBLANT' ? 'REDOUBLEMENT' : 'PASSAGE',
+      moyenne_annuelle:
+        r.moyenne_annuelle !== null && r.moyenne_annuelle !== undefined && Number.isFinite(r.moyenne_annuelle)
+          ? Math.round(Math.min(20, Math.max(0, r.moyenne_annuelle)) * 100) / 100
+          : null,
+      annee_scolaire: r.annee_scolaire,
+      scolarite_totale: Math.max(0, Math.round(r.scolarite_totale)),
+      montant_deja_paye: 0,
+      montant_don_total: 0,
+      telephone_parent: r.telephone_parent.trim(),
+      nom_parent: r.nom_parent?.trim() || null,
+      statut_inscription: 'inscrit',
+      date_inscription: today,
+      date_modification: nowIso,
+    }));
+
+    // Enregistrement par lots de 100 pour éviter les limites de requête
+    const chunkSize = 100;
+    for (let i = 0; i < payload.length; i += chunkSize) {
+      const chunk = payload.slice(i, i + chunkSize);
+      const { error } = await supabase.from('eleves').upsert(chunk, { onConflict: 'matricule' });
+      if (error) {
+        return { ok: false, count: i, error: error.message };
+      }
+    }
+
+    return { ok: true, count: payload.length };
+  } catch (err) {
+    return {
+      ok: false,
+      count: 0,
+      error: err instanceof Error ? err.message : "Erreur lors de l'import massif Supabase.",
+    };
+  }
+}
+
+export async function getPendingBulletinRequestForEleve(
+  eleveId: string,
+  matricule: string
+): Promise<{
+  data: { id: string; date_demande: string; bulletin_nom_fichier?: string | null; statut_admission: string } | null;
+  error?: string;
+}> {
+  if (!supabase) return { data: null };
+  try {
+    const { data, error } = await supabase
+      .from('demandes_admission')
+      .select('id, date_demande, bulletin_nom_fichier, statut_admission')
+      .or(`eleve_id.eq.${eleveId},matricule_attribue.ilike.${sanitizeSearchTerm(matricule)}`)
+      .eq('statut_admission', 'EN_ATTENTE')
+      .order('date_demande', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error && /eleve_id/i.test(error.message)) {
+      const fallback = await supabase
+        .from('demandes_admission')
+        .select('id, date_demande, bulletin_nom_fichier, statut_admission')
+        .ilike('matricule_attribue', sanitizeSearchTerm(matricule))
+        .eq('statut_admission', 'EN_ATTENTE')
+        .order('date_demande', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (fallback.error) return { data: null, error: fallback.error.message };
+      return { data: fallback.data || null };
+    }
+    if (error) return { data: null, error: error.message };
+    return { data: data || null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'Erreur vérification du dossier.',
     };
   }
 }

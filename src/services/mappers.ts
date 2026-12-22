@@ -108,6 +108,7 @@ export const Mappers = {
       matriculeAttribue: row.matricule_attribue || undefined,
       motifRefus: row.motif_refus || undefined,
       dateTraitement: row.date_traitement || undefined,
+      eleveId: row.eleve_id || undefined,
       typeDemande:
         row.type_demande === 'ANCIEN_ELEVE' || row.est_nouvel_eleve === false
           ? 'ANCIEN_ELEVE'
@@ -152,6 +153,7 @@ export const Mappers = {
       telephone_parent: d.telephoneParent,
       email_parent: d.emailParent || null,
       adresse_domicile: d.adresse || null,
+      eleve_id: d.eleveId || null,
       type_demande: d.typeDemande || (d.estNouveauTransfert ? 'NOUVEAU' : 'ANCIEN_ELEVE'),
       classe_anterieure: d.classeAnterieure || null,
       est_nouvel_eleve: d.typeDemande === 'ANCIEN_ELEVE' ? false : d.estNouveauTransfert ?? true,
